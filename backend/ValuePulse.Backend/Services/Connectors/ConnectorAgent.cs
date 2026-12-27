@@ -59,6 +59,18 @@ public sealed class ConnectorAgent
         return s;
     }
 
+    // Clip a tool result for the model, but keep the closing "(cut: result longer than N KB)" note
+    // that McpClient adds, so the answer can still tell the user the text was shortened.
+    public static string ClipKeepingCutNote(string? s, int n)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length <= n) return s ?? "";
+        var i = s.LastIndexOf("\n(cut: result longer than", StringComparison.Ordinal);
+        if (i < 0 || s.Length - i > 120)
+            return BuiltInConnectors.Clip(s, n);
+        var note = s[(i + 1)..];
+        return BuiltInConnectors.Clip(s[..i], Math.Max(0, n - note.Length - 1)) + "\n" + note;
+    }
+
     private const int MaxCalls = 6;
     private readonly ConnectorService _connectors;
     private readonly OpenAIService _ai;
@@ -190,7 +202,7 @@ public sealed class ConnectorAgent
                     && !result.StartsWith("TOOL ERROR", StringComparison.OrdinalIgnoreCase))
                     answer.Wrote.Add(app.Name);
                 observations.AppendLine($"[{app.Name}] {tool}({args.ToJsonString()}):");
-                observations.AppendLine(BuiltInConnectors.Clip(result, 7000));
+                observations.AppendLine(ClipKeepingCutNote(result, 7000));
                 observations.AppendLine();
                 continue;
             }

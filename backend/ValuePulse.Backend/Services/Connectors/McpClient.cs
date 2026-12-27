@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ValuePulse.Backend.API.Services.Mcp;
 
 namespace ValuePulse.Backend.API.Services.Connectors;
 
@@ -29,6 +30,10 @@ public sealed class McpAuthRequiredException : Exception
 public sealed class McpClient
 {
     public const string ProtocolVersion = "2025-06-18";
+    /// <summary>The most of a server's reply that is read (hard: longer is refused). Bounds memory per call.</summary>
+    public const int MaxReplyBytes = 2 * 1024 * 1024;
+    /// <summary>The most tool-result text passed on to the agent; longer text is cut with a visible note.</summary>
+    public const int MaxTextBytes = 256 * 1024;
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
     private readonly string _url;
     private readonly string? _token;
@@ -90,7 +95,10 @@ public sealed class McpClient
             else if (type == "resource") sb.AppendLine(c?["resource"]?["text"]?.GetValue<string>() ?? c?["resource"]?["uri"]?.GetValue<string>());
         }
         if (sb.Length == 0 && r?["structuredContent"] != null) sb.Append(r["structuredContent"]!.ToJsonString());
-        return sb.ToString().Trim();
+        var all = sb.ToString().Trim();
+        // what goes on to the agent is at most MaxTextBytes (measured as JSON, like the built-in agent tools); a cut says so
+        var fitted = AgentToolCaps.FitJson(all, MaxTextBytes);
+        return fitted.Length < all.Length ? $"{fitted.TrimEnd()}\n(cut: result longer than {MaxTextBytes / 1024} KB)" : all;
     }
 
     private async Task NotifyAsync(string method, CancellationToken ct)
@@ -129,7 +137,7 @@ public sealed class McpClient
             }
             if (reason == null)
             {
-                var body = await res.Content.ReadAsStringAsync(ct);
+                var body = await ErrorBodyAsync(res, ct);
                 if (!string.IsNullOrWhiteSpace(body)) reason = body.Length > 200 ? body[..200] : body;
             }
             throw new McpAuthRequiredException(meta, reason);
@@ -137,34 +145,43 @@ public sealed class McpClient
         if (res.Headers.TryGetValues("Mcp-Session-Id", out var sid)) _session = sid.FirstOrDefault() ?? _session;
         if (!res.IsSuccessStatusCode)
         {
-            var text = await res.Content.ReadAsStringAsync(ct);
+            var text = await ErrorBodyAsync(res, ct);
             throw new HttpRequestException($"The MCP server answered {(int)res.StatusCode}: {Trim(text, 200)}");
         }
 
         JsonNode? message = null;
         var type = res.Content.Headers.ContentType?.MediaType ?? "";
+        // a reply longer than MaxReplyBytes is never read to its end (a cut JSON document cannot be parsed): it is refused
+        var tooLong = new InvalidOperationException($"The MCP server's reply to {method} is longer than {MaxReplyBytes / (1024 * 1024)} MB, so it was not read");
         if (type.Contains("event-stream"))
         {
-            // read events until the response with our id arrives
+            // read events until the response with our id arrives, never more than MaxReplyBytes in all
             using var stream = await res.Content.ReadAsStreamAsync(ct);
-            using var reader = new StreamReader(stream);
+            using var bounded = new AgentToolCaps.BoundedReadStream(stream, MaxReplyBytes);
+            using var reader = new StreamReader(bounded);
             var data = new StringBuilder();
-            string? line;
-            while ((line = await reader.ReadLineAsync(ct)) != null)
+            try
             {
-                if (line.StartsWith("data:")) data.Append(line[5..].TrimStart());
-                else if (line.Length == 0 && data.Length > 0)
+                string? line;
+                while ((line = await reader.ReadLineAsync(ct)) != null)
                 {
-                    var node = JsonNode.Parse(data.ToString());
-                    data.Clear();
-                    if (node?["id"]?.ToString() == id.ToString()) { message = node; break; }
+                    if (line.StartsWith("data:")) data.Append(line[5..].TrimStart());
+                    else if (line.Length == 0 && data.Length > 0)
+                    {
+                        var node = JsonNode.Parse(data.ToString());
+                        data.Clear();
+                        if (node?["id"]?.ToString() == id.ToString()) { message = node; break; }
+                    }
                 }
             }
+            catch (AgentToolCaps.BoundedReadStream.LimitException) { throw tooLong; }
             if (message == null && data.Length > 0) message = JsonNode.Parse(data.ToString());
         }
         else
         {
-            var text = await res.Content.ReadAsStringAsync(ct);
+            using var stream = await res.Content.ReadAsStreamAsync(ct);
+            var (text, more) = await AgentToolCaps.ReadPrefixAsync(stream, MaxReplyBytes, ct);
+            if (more) throw tooLong;
             if (!string.IsNullOrWhiteSpace(text)) message = JsonNode.Parse(text);
         }
         if (message?["error"] is JsonNode err)
@@ -173,6 +190,13 @@ public sealed class McpClient
         if (message?["result"] is not JsonNode result)
             throw new InvalidOperationException($"The MCP server ended its reply to {method} without an answer");
         return result;
+    }
+
+    /// <summary>The start of an error reply (only a few hundred characters are ever shown), never the whole of a huge one.</summary>
+    private static async Task<string> ErrorBodyAsync(HttpResponseMessage res, CancellationToken ct)
+    {
+        using var stream = await res.Content.ReadAsStreamAsync(ct);
+        return (await AgentToolCaps.ReadPrefixAsync(stream, 4096, ct)).Text;
     }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
