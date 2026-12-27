@@ -164,11 +164,15 @@ public sealed class McpClient
         }
         else
         {
-            message = JsonNode.Parse(await res.Content.ReadAsStringAsync(ct));
+            var text = await res.Content.ReadAsStringAsync(ct);
+            if (!string.IsNullOrWhiteSpace(text)) message = JsonNode.Parse(text);
         }
         if (message?["error"] is JsonNode err)
             throw new InvalidOperationException($"MCP {method} failed: {err["message"]?.GetValue<string>() ?? err.ToJsonString()}");
-        return message?["result"];
+        // a reply with no answer in it (stream closed early, empty body) is a failure, not an empty success
+        if (message?["result"] is not JsonNode result)
+            throw new InvalidOperationException($"The MCP server ended its reply to {method} without an answer");
+        return result;
     }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
