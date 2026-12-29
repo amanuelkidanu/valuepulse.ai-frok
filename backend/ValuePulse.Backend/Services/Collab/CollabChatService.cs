@@ -629,13 +629,19 @@ public class CollabChatService
         var levels = await _db.CollabChannelLevels.AsNoTracking().Where(l => l.UserId == userId).ToDictionaryAsync(l => l.ChannelId, l => l.Level, ct);
         var dms = await _db.CollabChannels.Where(c => c.Kind == "dm" && mine.Select(m => m.ChannelId).Contains(c.Id)).Select(c => c.Id).ToListAsync(ct);
         var tag = $",{userId},";
+        // one grouped query for every conversation (total and mentions of me), then the level rules in memory
+        // one grouped query for every conversation (total and mentions of me), then the level rules in memory
+        var counts = await (from m in _db.CollabChannelMembers.AsNoTracking()
+                            where m.UserId == userId
+                            join x in _db.CollabMessages.AsNoTracking() on m.ChannelId equals x.ChannelId
+                            where x.CreatedAt > m.LastReadAt && x.UserId != userId && !x.Deleted && x.ParentId == null
+                            group x by x.ChannelId into g
+                            select new { ChannelId = g.Key, Total = g.Count(), Mentions = g.Count(x => x.MentionsAll || (x.MentionIds != null && x.MentionIds.Contains(tag))) }).ToListAsync(ct);
         var n = 0;
-        foreach (var m in mine)
+        foreach (var c in counts)
         {
-            var q = _db.CollabMessages.Where(x => x.ChannelId == m.ChannelId && x.CreatedAt > m.LastReadAt && x.UserId != userId && !x.Deleted && x.ParentId == null);
-            var level = levels.GetValueOrDefault(m.ChannelId, "all");
-            if (level == "all" || dms.Contains(m.ChannelId) && level != "muted") n += await q.CountAsync(ct);
-            else n += await q.CountAsync(x => x.MentionsAll || (x.MentionIds != null && x.MentionIds.Contains(tag)), ct);
+            var level = levels.GetValueOrDefault(c.ChannelId, "all");
+            n += level == "all" || dms.Contains(c.ChannelId) && level != "muted" ? c.Total : c.Mentions;
         }
         return n;
     }
@@ -712,16 +718,18 @@ public class CollabChatService
             .OrderByDescending(m => m.LastReplyAt).Take(40).ToListAsync(ct);
         var dtos = await DtosAsync(parents, userId, ct);
         var channels = await _db.CollabChannels.Where(c => parents.Select(m => m.ChannelId).Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
-        var lastReplies = new List<object?>();
-        foreach (var p in parents)
-        {
-            var last = await _db.CollabMessages.Where(r => r.ParentId == p.Id && !r.Deleted).OrderByDescending(r => r.Id).Take(2).ToListAsync(ct);
-            lastReplies.Add(last.Count == 0 ? null : await DtosAsync(last.OrderBy(x => x.Id).ToList(), userId, ct));
-        }
+        // the 2 newest live replies of every parent in one query (a reply is kept when fewer than 2 live replies are newer), shaped in one go
+        // the 2 newest live replies of every parent in one query (a reply is kept when fewer than 2 live replies are newer), shaped in one go
+        var parentIds = parents.Select(p => p.Id).ToList();
+        var lastRows = parentIds.Count == 0 ? new List<CollabMessageDb>()
+            : await _db.CollabMessages.Where(r => r.ParentId != null && parentIds.Contains(r.ParentId.Value) && !r.Deleted
+                && _db.CollabMessages.Count(o => o.ParentId == r.ParentId && !o.Deleted && o.Id > r.Id) < 2).OrderBy(r => r.Id).ToListAsync(ct);
+        var lastDtos = await DtosAsync(lastRows, userId, ct);
+        var lastReplies = lastRows.Zip(lastDtos).GroupBy(x => x.First.ParentId!.Value).ToDictionary(g => g.Key, g => g.Select(x => x.Second).ToList());
         return parents.Select((p, i) => (object)new
         {
             channelId = p.ChannelId, where = channels[p.ChannelId].Kind == "channel" ? "#" + channels[p.ChannelId].Name : channels[p.ChannelId].Kind == "dm" ? "Direct message" : channels[p.ChannelId].Name,
-            parent = dtos[i], latest = lastReplies[i],
+            parent = dtos[i], latest = lastReplies.GetValueOrDefault(p.Id),
         }).ToList();
     }
 
