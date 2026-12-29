@@ -563,7 +563,7 @@ public class CollabChatService
 
     public async Task<object> EditAsync(long companyId, long userId, long id, string? body, bool delete, CancellationToken ct)
     {
-        var msg = await _db.CollabMessages.FirstOrDefaultAsync(m => m.Id == id, ct) ?? throw new CollabException(404, "Message not found.");
+        var msg = await _db.CollabMessages.FirstOrDefaultAsync(m => m.Id == id && !m.Deleted, ct) ?? throw new CollabException(404, "Message not found.");
         await VisibleAsync(companyId, userId, msg.ChannelId, ct);
         if (msg.UserId != userId) throw new CollabException(403, "You can only change your own messages.");
         if (delete)
