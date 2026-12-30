@@ -1,6 +1,7 @@
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using ValuePulse.Backend.API.Services;
 using ValuePulse.Backend.API.Services.Auth;
 using ValuePulse.Backend.API.Services.ResourceGrants;
 using ValuePulse.Backend.Models.DB;
@@ -93,13 +94,12 @@ public sealed class AuditLogController : ControllerBase
         if (!string.IsNullOrWhiteSpace(f.Q))
         {
             // the typed text is searched literally: \, % and _ are escaped so they are not LIKE wildcards
-            var like = $"%{EscapeLike(f.Q.Trim())}%";
+            var like = LikePattern.Contains(f.Q);
             q = q.Where(e => EF.Functions.ILike(e.Action, like, "\\") || EF.Functions.ILike(e.ResourceId, like, "\\") || (e.Detail != null && EF.Functions.ILike(e.Detail, like, "\\")) || (e.Ip != null && EF.Functions.ILike(e.Ip, like, "\\")));
         }
         return q;
     }
 
-    private static string EscapeLike(string s) => s.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
     /// <summary>Names for the people and resources of a page of events (ids stay in the record).</summary>
     private async Task<(Dictionary<long, (string Name, string Email, string Kind)> People, Dictionary<(string, string), string> Names)> NamesAsync(List<AccessEventDb> events, CancellationToken ct)

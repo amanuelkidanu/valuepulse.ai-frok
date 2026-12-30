@@ -495,7 +495,8 @@ public partial class WorkIqService
         var reachable = all.Where(x => x.OwnerUserId == userId || sharedIds.Contains(x.Id));
         if (!string.IsNullOrWhiteSpace(q))
         {
-            var hits = await reachable.Where(x => x.TrashedAt == null && EF.Functions.ILike(x.Name, "%" + q.Trim() + "%"))
+            var like = LikePattern.Contains(q);
+            var hits = await reachable.Where(x => x.TrashedAt == null && EF.Functions.ILike(x.Name, like, LikePattern.EscapeChar))
                 .OrderBy(x => x.Kind != "folder").ThenBy(x => x.Name).Take(100).ToListAsync(ct);
             return await DtosAsync(companyId, userId, hits, ct);
         }
@@ -1306,7 +1307,10 @@ public partial class WorkIqService
         var agents = await _db.AgentProfiles.AsNoTracking().Where(a => a.CompanyId == companyId && a.Enabled).Select(a => a.UserId).ToListAsync(ct);
         var users = _db.Users.AsNoTracking().Where(u => u.CompanyId == companyId && (u.Kind != "service" || agents.Contains(u.Id)) && u.Kind != "support" && u.Id != userId && u.Status == "active");
         if (!string.IsNullOrWhiteSpace(q))
-            users = users.Where(u => EF.Functions.ILike(u.Name, "%" + q.Trim() + "%") || EF.Functions.ILike(u.Email, "%" + q.Trim() + "%"));
+        {
+            var like = LikePattern.Contains(q);
+            users = users.Where(u => EF.Functions.ILike(u.Name, like, LikePattern.EscapeChar) || EF.Functions.ILike(u.Email, like, LikePattern.EscapeChar));
+        }
         return await users.OrderBy(u => u.Name).Take(20).Select(u => new PersonDto { Id = u.Id, Name = u.Name, Email = u.Email, Image = u.Image }).ToListAsync(ct);
     }
 
