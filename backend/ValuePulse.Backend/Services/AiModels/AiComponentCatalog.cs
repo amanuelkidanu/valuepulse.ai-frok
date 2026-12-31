@@ -159,6 +159,7 @@ public static class AiComponentCatalog
             new("workiq-assistant", "WorkIQ Assistant", "Agent", "workiq", "WorkIQ", "tier2", "Summarizes, outlines, rewrites and drafts inside WorkIQ documents, spreadsheets and presentations."),
             new("collab-notes", "CollabIQ Meeting Notes", "Agent", "collab", "CollabIQ", "tier2", "Writes the summary, decisions, action items and open questions from a meeting transcript."),
             new("bi-reference", "Dashboard Reference Reader", "Agent", "dashboard-builder", "Dashboard Builder", "tier1", "Reads a dashboard screenshot or PDF (Power BI, Tableau…) so PulseBI can rebuild it on your data."),
+            new("collab-ask", "CollabIQ Ask Meetings and Mail", "Agent", "collab", "CollabIQ", "tier2", "Answers a question from your meeting recordings and email, citing each source, and checks every claim against the cited words."),
             new("collab-brief", "CollabIQ Briefs", "Agent", "collab", "CollabIQ", "tier3", "Inbox and channel catch-ups, reply ideas and meeting prep briefs."),
             new("collab-mail", "CollabIQ Mail Writer", "Agent", "collab", "CollabIQ", "tier3", "Drafts emails from a short description, in the sender's voice."),
             new("column-facts-agent", "Column Facts Agent", "Agent", "metadata", "Metadata", "tier2", "Drafts each column's short label and rule of use from its observed profile (people can confirm)."),

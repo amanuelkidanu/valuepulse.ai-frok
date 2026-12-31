@@ -377,6 +377,11 @@ public class CollabController : ControllerBase
     [HttpPut("recordings/{id:guid}")]
     public Task<ActionResult> UpdateRecording(Guid id, [FromBody] CollabRecordingUpdate p, CancellationToken ct) => Run(() => _rec.UpdateAsync(C, U, id, p.Title, p.Visibility, ct));
 
+    /// <summary>Ask across meetings and mail: one answer from the recordings shared with you and your own email, every
+    /// claim cited (recording moment or email) and anything the sources don't state marked as not supported.</summary>
+    [HttpPost("ask")]
+    public Task<ActionResult> AskAcross([FromBody] CollabCitedAskInput p, [FromServices] CollabCitedAskService ask, CancellationToken ct) => Run(() => ask.AskAsync(C, U, p, ct));
+
     [HttpPost("recordings/{id:guid}/ask")]
     public Task<ActionResult> Ask(Guid id, [FromBody] CollabAskInput p, CancellationToken ct) => Run(() => _rec.AskAsync(C, U, id, p.Question, ct));
 

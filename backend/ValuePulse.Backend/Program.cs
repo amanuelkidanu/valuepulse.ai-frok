@@ -775,6 +775,9 @@ namespace ValuePulse.Backend
             builder.Services.AddSingleton(sp => new ValuePulse.Backend.API.Services.Collab.SpeechToText(
                 sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<ILogger<ValuePulse.Backend.API.Services.Collab.SpeechToText>>()));
             builder.Services.AddScoped<ValuePulse.Backend.API.Services.Collab.CollabRecordingService>();
+            builder.Services.AddScoped<ValuePulse.Backend.API.Services.Collab.ICollabAskMail, ValuePulse.Backend.API.Services.Collab.CollabMailboxAskMail>();
+            builder.Services.AddScoped<ValuePulse.Backend.API.Services.Collab.ICollabAskModel, ValuePulse.Backend.API.Services.Collab.CollabAskModel>();
+            builder.Services.AddScoped<ValuePulse.Backend.API.Services.Collab.CollabCitedAskService>();
             builder.Services.AddScoped<ValuePulse.Backend.API.Services.Data.SheetToTableService>();
             builder.Services.AddScoped<RepositoryQualityLoader>();
             builder.Services.AddScoped<BoardFilteringService>();

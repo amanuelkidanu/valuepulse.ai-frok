@@ -49,6 +49,7 @@ Recordings
 
 - [Record your screen and camera](record-your-screen.md)
 - [Watch a recording and use its notes](watch-a-recording.md)
+- [Ask across your meetings and mail](ask-meetings-and-mail.md)
 - [Record any browser meeting with the CollabIQ Companion](use-the-companion-extension.md)
 
 ## Related
