@@ -13,8 +13,9 @@ self-hosted model can invent dates, owners and figures; an answer that looks cit
 
 ## Decision (Ruling)
 1. **One endpoint**, `POST /collab/ask` with `{ question, recordingIds? }`: answers from the recordings shared with
-   the person (their own, meetings they organised or were invited to, company-wide ones; named recordings are checked
-   exactly like opening them, 403/404 otherwise; skipped ranges are never read) and from **their own mailbox only**
+   the person (their own, meetings they organised or were invited to, company-wide ones; at most 5 named recordings,
+   more is refused with 400; each named recording is checked exactly like opening it, 403/404 otherwise; skipped
+   ranges are never read) and from **their own mailbox only**
    (inbox and sent, searched for the question's words). Nobody else's recording or email is loaded, so nothing else can
    be quoted.
 2. **Sources in parts**: each transcript in parts of about 90 words (new part at a pause over 20 s), ranked against the
@@ -26,7 +27,9 @@ self-hosted model can invent dates, owners and figures; an answer that looks cit
    - a recording citation becomes the exact transcript range (start–end seconds) holding the words; an email citation
      is the message id, sender, subject and the words;
    - every number, month, weekday and name in the claim must be in the cited words (or the email's sender, recipient,
-     date or subject);
+     date or subject). A number is compared as one value however it is written: "twenty five", "twenty-five" and 25
+     are the same; "three hundred and five" is 305; thousand, million and billion (and k, m, bn right after a figure)
+     are part of the number, so "2.4 million" matches 2,400,000 but not "2.4 billion" or 2.4;
    - the model is then asked, claim by claim, whether the cited words state the claim.
    A claim failing any check is shown marked **[Not supported by your sources]**, without citations. A claim that
    only says the sources don't cover something is kept as such.
@@ -46,7 +49,8 @@ self-hosted model can invent dates, owners and figures; an answer that looks cit
 
 ## Acceptance criteria
 - Only recordings the person may open and only their own mailbox are read; a named recording they may not open is
-  refused (403, or 404 in another company) before any model call.
+  refused (403, or 404 in another company) before any model call, and more than 5 named recordings are refused (400)
+  before anything is read.
 - Every citation shown resolves to a source passage containing the cited words: a recording id and transcript range,
   or an email message id; no citation to an unknown source is ever shown.
 - A claim whose dates, numbers, months, weekdays or names are not in its cited words, or whose cited words don't state
@@ -66,7 +70,10 @@ invented material claim not marked unsupported (target 0); questions needing a m
 
 ## Risk
 - The model checks ("do the cited words state this", "does this answer the question") are made by the same model and
-  can be wrong; the word checks (quotes, numbers, dates, names) are exact but cannot catch every change of meaning.
+  can be wrong. The word checks are exact for what they compare: quoted words, numbers (as values, including spelled-out
+  numbers and thousand/million/billion), months, weekdays and capitalised names. They do not read ordinals ("third"),
+  fractions in words ("half") or "dozen", and they cannot catch a change of meaning
+  that keeps the same words and figures; those rest on the model's own "states the claim" check.
 - A quote crossing two transcript parts is not found, so a true claim can be shown as not supported.
 - Ranking by shared words can miss the right part of a long meeting when the question uses different words.
 - More model calls per question (one answer, then one or two short checks per claim).

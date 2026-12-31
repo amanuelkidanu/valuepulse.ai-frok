@@ -40,7 +40,9 @@ CollabIQ, and needs to know exactly where meeting audio goes. Today:
      it was sent as one request; a slower self-hosted server could not answer within the 10-minute request limit. With
      a non-OpenAI `Transcription:BaseUrl`, audio longer than `ChunkSeconds` (or, length unknown, over 1 MB) is also
      split. The request limit is now a setting, `Transcription:TimeoutSeconds` (default 600, as before); a request that
-     runs over fails with a message naming the part and the setting. With OpenAI nothing changes: audio is split only
+     runs over fails with a message naming the part and the setting. Spoken PulseIQ questions keep their own, shorter
+     limit, `Transcription:QuestionTimeoutSeconds` (default 90, as before). A server that cannot be reached fails the
+     part with "could not be reached"; the server address and ffmpeg's own output go to the server log only. With OpenAI nothing changes: audio is split only
      when it is over the size limit.
 4. **Companion on your own domain**: the extension source moves into the repository at `extensions/collab-companion/`.
    It keeps `localhost` and `*.valuepulse.ai` as built-in hosts and declares optional host access; when you connect to
@@ -83,6 +85,13 @@ CollabIQ, and needs to know exactly where meeting audio goes. Today:
 - `POST /collab/recordings` and `POST /collab/companion/recordings` refuse a recording without a valid notice
   confirmation of the same person (not older than 24 hours, not used before). The recording stores who confirmed and
   when (server time); the library, recording page and notes document show it.
+- A confirmation is used once even when two uploads with it arrive at the same time: it is taken for one recording in
+  its own save before any file is stored, and the other upload is refused ("already used"). If the upload then fails,
+  the confirmation is given back, so a retry works.
+- A recording whose start time is more than 5 minutes before the confirmation is refused ("This recording started
+  before the recording notice was confirmed"). The 5 minutes allow for clock differences and the page recorder, which
+  confirms while the browser's share picker opens. The start time comes from the client, so this is a consistency
+  check, not proof.
 - Product copy says "notice confirmed", never "consent" or that the notice is legally sufficient.
 
 ## Metric
@@ -101,5 +110,6 @@ consent collection or legal advice; per-country notice rules; any change to how 
   over the limit fails with a message saying ffmpeg is needed.
 - The notice is a statement by the person recording; CollabIQ cannot verify participants were told.
 - Recordings made before this change have no notice record and show none.
-- The Companion's optional host access means Chrome shows a permission prompt the first time a custom address is used;
-  managed fleets can pre-grant it by policy.
+- The Companion's optional host access means Chrome shows a permission prompt the first time a custom address is used.
+  IT can force-install the extension by policy, but each person still allows access to the CollabIQ address once when
+  they connect.

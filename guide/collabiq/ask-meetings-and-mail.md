@@ -10,7 +10,7 @@ of the answer.
 ## Before you start
 
 This is available to integrations and administrators through the CollabIQ API (`POST /collab/ask` with
-`{"question": "…"}`, optionally `"recordingIds": ["…"]`); it does not have its own screen yet. To ask one recording
+`{"question": "…"}`, optionally `"recordingIds": ["…"]` with up to 5 recordings); it does not have its own screen yet. To ask one recording
 only, use **Ask** on the recording page (see [Watch a recording](watch-a-recording.md)).
 
 ## What is used
@@ -30,6 +30,7 @@ only, use **Ask** on the recording page (see [Watch a recording](watch-a-recordi
 
 ## Which AI model answers
 
-The answer is written and checked by the **CollabIQ Ask Meetings and Mail** component on the AI Models page. Your
-administrator can point it at a model server your organisation runs, so questions, transcripts and email stay on your
-own servers.
+The answer is written and checked by the **CollabIQ Ask Meetings and Mail** component on the AI Models page. Unless
+your administrator changes it, that component uses the hosted model configured for it, so the question and the
+transcript parts and emails it uses are sent to that model's provider. Your administrator can point it at a model
+server your organisation runs, so questions, transcripts and email stay on your own servers.
