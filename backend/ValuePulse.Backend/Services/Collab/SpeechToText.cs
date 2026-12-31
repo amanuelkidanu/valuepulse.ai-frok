@@ -20,12 +20,20 @@ namespace ValuePulse.Backend.API.Services.Collab;
 /// <item><c>Transcription:MaxRequestBytes</c>: largest audio sent in one request, default 25 MB</item>
 /// <item><c>Transcription:ChunkSeconds</c>: longest part when longer audio is split, default 600. Parts are cut at the
 ///   quietest moment shortly before that length, so a word or sentence is not cut in two.</item>
+/// <item><c>Transcription:TimeoutSeconds</c>: how long one request may take, default 600</item>
 /// </list>
+/// With OpenAI, audio is split only when it is over <c>MaxRequestBytes</c>. With a server you run, audio longer than
+/// <c>ChunkSeconds</c> is also split, so one request never holds an hour of audio on a slower server.
 /// </summary>
 public sealed class SpeechToText
 {
     public const string OpenAiBaseUrl = "https://api.openai.com/v1";
-    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
+    // the time limit is per request (Transcription:TimeoutSeconds), not on the client
+    private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+    /// <summary>With a server you run and no duration given, audio smaller than this is sent whole without probing its
+    /// length (about 4 minutes at the Companion's 32 kbps).</summary>
+    public const long SmallAudioBytes = 1024 * 1024;
 
     private readonly IConfiguration _cfg;
     private readonly ILogger _log;
@@ -39,7 +47,7 @@ public sealed class SpeechToText
     public SpeechToText(IConfiguration cfg, ILogger log, HttpMessageHandler? handler, IAudioChunker? chunker)
     {
         _cfg = cfg; _log = log;
-        _http = handler == null ? SharedHttp : new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
+        _http = handler == null ? SharedHttp : new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         _chunker = chunker ?? new FfmpegAudioChunker();
     }
 
@@ -53,6 +61,7 @@ public sealed class SpeechToText
         ?? (UsesOpenAi ? Setting("OpenAI:TranscribeModel") ?? "gpt-4o-mini-transcribe" : RecordingModel);
     public long MaxRequestBytes => long.TryParse(Setting("Transcription:MaxRequestBytes"), out var b) && b > 0 ? b : 25L * 1024 * 1024;
     public int ChunkSeconds => int.TryParse(Setting("Transcription:ChunkSeconds"), out var s) && s >= 30 ? s : 600;
+    public int TimeoutSeconds => int.TryParse(Setting("Transcription:TimeoutSeconds"), out var t) && t >= 1 ? t : 600;
 
     /// <summary>The bearer key for the configured server, or null (no Authorization header).</summary>
     public string? ApiKey => Setting("Transcription:ApiKey")
@@ -71,8 +80,21 @@ public sealed class SpeechToText
         foreach (var (k, v) in fields) form.Add(new StringContent(v), k);
         using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = form };
         if (ApiKey is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        using var res = await _http.SendAsync(req, ct);
-        var body = await res.Content.ReadAsStringAsync(ct);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(TimeoutSeconds));
+        HttpResponseMessage res;
+        string body;
+        try
+        {
+            res = await _http.SendAsync(req, limit.Token);
+            body = await res.Content.ReadAsStringAsync(limit.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _log.LogWarning("Speech-to-text: no answer from {Endpoint} within {Seconds}s", Endpoint, TimeoutSeconds);
+            throw new SpeechToTextException(504, $"The speech-to-text server did not answer within {TimeoutSeconds} s (Transcription:TimeoutSeconds).");
+        }
+        using var owned = res;
         if (!res.IsSuccessStatusCode)
         {
             _log.LogWarning("Speech-to-text failed: {Status} {Body}", (int)res.StatusCode, body.Length > 300 ? body[..300] : body);
@@ -82,15 +104,24 @@ public sealed class SpeechToText
         catch (JsonException) { throw new SpeechToTextException((int)res.StatusCode); }
     }
 
+    /// <summary>Whether a recording is split before it is sent: always when over <see cref="MaxRequestBytes"/>; with a server
+    /// you run also when it is longer than <see cref="ChunkSeconds"/> (or, length unknown, not small).</summary>
+    public bool ShouldSplit(long bytes, double durationSeconds)
+    {
+        if (bytes > MaxRequestBytes) return true;
+        if (UsesOpenAi) return false;
+        return durationSeconds > 0 ? durationSeconds > ChunkSeconds : bytes > SmallAudioBytes;
+    }
+
     /// <summary>
-    /// A recording's timestamped transcript. Audio over <see cref="MaxRequestBytes"/> is split into parts of at most
-    /// <see cref="ChunkSeconds"/>, cut at quiet moments; each part is transcribed in order and its times are shifted by the part's start.
-    /// A part that fails fails the whole transcript (no silent gaps).
+    /// A recording's timestamped transcript. Audio that <see cref="ShouldSplit"/> is split into parts of at most
+    /// <see cref="ChunkSeconds"/>, cut at quiet moments; each part is transcribed in order and its times are shifted by
+    /// the part's start. A part that fails fails the whole transcript (no silent gaps).
     /// </summary>
     public async Task<List<CollabSegment>> TranscribeRecordingAsync(byte[] audio, string prompt, string? language, double durationSeconds, CancellationToken ct)
     {
         var (ext, mime) = Sniff(audio);
-        if (audio.LongLength <= MaxRequestBytes)
+        if (!ShouldSplit(audio.LongLength, durationSeconds))
             return await PartAsync(audio, ext, mime, 0, durationSeconds, prompt, language, ct);
 
         var chunks = await _chunker.SplitAsync(audio, ext, ChunkSeconds, ct);
@@ -107,7 +138,10 @@ public sealed class SpeechToText
             if (tail.Length > 300) tail = tail[^300..];
             var partPrompt = tail.Length == 0 ? prompt : $"{prompt} {tail}";
             try { all.AddRange(await PartAsync(c.Bytes, c.Ext, c.Mime, c.Start, c.End - c.Start, partPrompt, language, ct)); }
-            catch (SpeechToTextException ex) { throw new SpeechToTextException(ex.Status, $"Part {i + 1} of {chunks.Count} could not be transcribed."); }
+            catch (SpeechToTextException ex)
+            {
+                throw new SpeechToTextException(ex.Status, $"Part {i + 1} of {chunks.Count} could not be transcribed." + (ex.Status == 504 ? " " + ex.Message : ""));
+            }
         }
         return all;
     }

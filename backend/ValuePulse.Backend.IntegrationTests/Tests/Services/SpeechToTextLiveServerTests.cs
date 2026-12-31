@@ -17,6 +17,8 @@ namespace ValuePulse.Backend.IntegrationTests.Tests.Services;
 /// <item><c>VP_TEST_STT_MODEL</c> (optional): the model name the server expects</item>
 /// <item><c>VP_TEST_STT_CHUNK_SECONDS</c> (optional): part length when the audio is over the request limit</item>
 /// <item><c>VP_TEST_STT_MAX_REQUEST_BYTES</c> (optional): largest audio sent in one request</item>
+/// <item><c>VP_TEST_STT_DURATION</c> (optional): the recording's length in seconds, as the recorder reports it</item>
+/// <item><c>VP_TEST_STT_TIMEOUT_SECONDS</c> (optional): how long one request may take</item>
 /// <item><c>VP_TEST_STT_OUT</c> (optional): where to write the transcript, the parts and the requests as JSON</item>
 /// </list>
 /// Otherwise it is reported as skipped, not passed.
@@ -66,13 +68,16 @@ public class SpeechToTextLiveServerTests
         if (Environment.GetEnvironmentVariable("VP_TEST_STT_MODEL") is { Length: > 0 } model) settings["Transcription:Model"] = model;
         if (Environment.GetEnvironmentVariable("VP_TEST_STT_CHUNK_SECONDS") is { Length: > 0 } secs) settings["Transcription:ChunkSeconds"] = secs;
         if (Environment.GetEnvironmentVariable("VP_TEST_STT_MAX_REQUEST_BYTES") is { Length: > 0 } max) settings["Transcription:MaxRequestBytes"] = max;
+        if (Environment.GetEnvironmentVariable("VP_TEST_STT_TIMEOUT_SECONDS") is { Length: > 0 } limit) settings["Transcription:TimeoutSeconds"] = limit;
+        var duration = double.TryParse(Environment.GetEnvironmentVariable("VP_TEST_STT_DURATION"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0;
         var cfg = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
         var chunker = new RecordingChunker();
         var watch = new Watch();
         var stt = new SpeechToText(cfg, NullLogger.Instance, watch, chunker);
 
         var sw = Stopwatch.StartNew();
-        var segments = await stt.TranscribeRecordingAsync(audio, "A business meeting: Weekly operations review.", null, 0, CancellationToken.None);
+        var segments = await stt.TranscribeRecordingAsync(audio, "A business meeting: Weekly operations review.", null, duration, CancellationToken.None);
         sw.Stop();
 
         var parts = chunker.Parts.Select((p, i) => new
@@ -85,7 +90,8 @@ public class SpeechToTextLiveServerTests
         if (Environment.GetEnvironmentVariable("VP_TEST_STT_OUT") is { Length: > 0 } outPath)
             await File.WriteAllTextAsync(outPath, JsonSerializer.Serialize(new
             {
-                Server = url, stt.RecordingModel, AudioBytes = audio.LongLength, stt.MaxRequestBytes, stt.ChunkSeconds,
+                Server = url, stt.RecordingModel, AudioBytes = audio.LongLength, DurationSeconds = duration, stt.MaxRequestBytes, stt.ChunkSeconds, stt.TimeoutSeconds,
+                Split = stt.ShouldSplit(audio.LongLength, duration),
                 WallSeconds = Math.Round(sw.Elapsed.TotalSeconds, 1), Parts = parts,
                 Requests = watch.Requests.Select(r => new { r.Url, r.Status, Seconds = Math.Round(r.Seconds, 1) }),
                 Segments = segments,
@@ -93,12 +99,13 @@ public class SpeechToTextLiveServerTests
 
         segments.Should().NotBeEmpty();
         watch.Requests.Should().OnlyContain(r => r.Url.StartsWith(url.TrimEnd('/') + "/") && r.Status == 200);
-        if (audio.LongLength > stt.MaxRequestBytes)
+        if (stt.ShouldSplit(audio.LongLength, duration) && chunker.Parts.Count > 1)
         {
             parts.Should().HaveCountGreaterThan(1);
             watch.Requests.Should().HaveCount(parts.Count, "every part is sent once");
             parts.Should().OnlyContain(p => p.Segments > 0, "every part of the recording has text in the transcript");
         }
         else watch.Requests.Should().ContainSingle();
+        if (audio.LongLength > stt.MaxRequestBytes) parts.Should().HaveCountGreaterThan(1);
     }
 }
