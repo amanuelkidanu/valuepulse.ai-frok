@@ -199,7 +199,8 @@ public class CollabRecordingNoticeDb
     [MaxLength(16)] public string Source { get; set; } = "browser";
     /// <summary>Which wording was confirmed (the text can change; old confirmations keep theirs)</summary>
     [MaxLength(16)] public string Wording { get; set; } = "v1";
-    /// <summary>The recording it was used for; null until uploaded (a confirmation is used once)</summary>
+    /// <summary>The recording it was used for; null until uploaded (a confirmation is used once; a concurrency token, so
+    /// two uploads cannot both take it)</summary>
     public Guid? RecordingId { get; set; }
 }
 

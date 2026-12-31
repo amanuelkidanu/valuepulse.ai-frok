@@ -101,16 +101,50 @@ public sealed partial class CollabRecordingService
         return new { noticeId = n.Id, confirmedAt = Utc(n.ConfirmedAt), statement = NoticeStatement };
     }
 
-    /// <summary>The person's own, recent, unused confirmation, or a refusal: no recording is stored without one.</summary>
-    private async Task<CollabRecordingNoticeDb> NoticeForUploadAsync(long companyId, long userId, Guid? noticeId, CancellationToken ct)
+    /// <summary>How much earlier than the confirmation a recording may say it started (clock differences and the
+    /// confirmation request still in flight when recording begins).</summary>
+    public static readonly TimeSpan NoticeStartSkew = TimeSpan.FromMinutes(5);
+
+    private const string NoticeAsk = "Confirm the recording notice before recording: you host the meeting or have the host's permission, and you told participants it is being recorded and transcribed.";
+    private const string NoticeUsed = "This recording notice was already used for another recording. " + NoticeAsk;
+
+    /// <summary>The person's own, recent, unused confirmation, made before the recording started, or a refusal: no
+    /// recording is stored without one.</summary>
+    private async Task<CollabRecordingNoticeDb> NoticeForUploadAsync(long companyId, long userId, Guid? noticeId, DateTime start, CancellationToken ct)
     {
-        const string ask = "Confirm the recording notice before recording: you host the meeting or have the host's permission, and you told participants it is being recorded and transcribed.";
-        if (noticeId is not Guid nid) throw new CollabException(400, ask);
+        if (noticeId is not Guid nid) throw new CollabException(400, NoticeAsk);
         var n = await _db.CollabRecordingNotices.FirstOrDefaultAsync(x => x.Id == nid, ct);
-        if (n == null || n.CompanyId != companyId || n.UserId != userId) throw new CollabException(400, ask);
-        if (n.RecordingId != null) throw new CollabException(400, "This recording notice was already used for another recording. " + ask);
-        if (Utc(n.ConfirmedAt) < DateTime.UtcNow - NoticeValidFor) throw new CollabException(400, "This recording notice has expired. " + ask);
+        if (n == null || n.CompanyId != companyId || n.UserId != userId) throw new CollabException(400, NoticeAsk);
+        if (n.RecordingId != null) throw new CollabException(400, NoticeUsed);
+        if (Utc(n.ConfirmedAt) < DateTime.UtcNow - NoticeValidFor) throw new CollabException(400, "This recording notice has expired. " + NoticeAsk);
+        if (start < Utc(n.ConfirmedAt) - NoticeStartSkew) throw new CollabException(400, "This recording started before the recording notice was confirmed. " + NoticeAsk);
         return n;
+    }
+
+    /// <summary>Takes the confirmation for this recording in its own save, before any file is stored. The notice's
+    /// RecordingId is a concurrency token, so of two uploads racing with one confirmation only one can take it.</summary>
+    private async Task ClaimNoticeAsync(CollabRecordingNoticeDb notice, Guid recordingId, CancellationToken ct)
+    {
+        notice.RecordingId = recordingId;
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.Entry(notice).State = EntityState.Detached;
+            throw new CollabException(400, NoticeUsed);
+        }
+    }
+
+    /// <summary>A failed upload gives the confirmation back, so the person can try again with it.</summary>
+    private async Task ReleaseNoticeAsync(CollabRecordingNoticeDb notice, Guid recordingId)
+    {
+        try
+        {
+            foreach (var e in _db.ChangeTracker.Entries().Where(e => e.State == EntityState.Added).ToList()) e.State = EntityState.Detached;
+            if (notice.RecordingId != recordingId) return;
+            notice.RecordingId = null;
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception ex) { _log.LogWarning(ex, "CollabIQ: recording notice {Id} could not be released after a failed upload", notice.Id); }
     }
 
     // ---- upload ----
@@ -121,8 +155,25 @@ public sealed partial class CollabRecordingService
     {
         if (video.Length == 0) throw new CollabException(400, "The recording is empty.");
         if (video.Length > MaxVideoBytes) throw new CollabException(413, "Recordings are limited to 2 GB.");
-        var notice = await NoticeForUploadAsync(companyId, userId, noticeId, ct);
         var start = DateTime.SpecifyKind((startedAt ?? DateTime.UtcNow).ToUniversalTime(), DateTimeKind.Utc);
+        var notice = await NoticeForUploadAsync(companyId, userId, noticeId, start, ct);
+        var recordingId = Guid.NewGuid();
+        await ClaimNoticeAsync(notice, recordingId, ct);
+        try
+        {
+            return await StoreAsync(companyId, userId, title, start, duration, source, sourceUrl, video, audio, meetingId, ct, thumb, camera, notesTo, language, notice, recordingId);
+        }
+        catch
+        {
+            await ReleaseNoticeAsync(notice, recordingId);
+            throw;
+        }
+    }
+
+    private async Task<object> StoreAsync(long companyId, long userId, string? title, DateTime start, int duration, string source, string? sourceUrl,
+        IFormFile video, IFormFile? audio, Guid? meetingId, CancellationToken ct, IFormFile? thumb, IFormFile? camera,
+        string? notesTo, string? language, CollabRecordingNoticeDb notice, Guid recordingId)
+    {
         title = Clean(title);
         // a meeting captured by the Companion during one of the user's CollabIQ meetings belongs to it (a screen video
         // recorded in the page is the person's own, even if a meeting happens to be on)
@@ -165,14 +216,13 @@ public sealed partial class CollabRecordingService
         var r = new CollabRecordingDb
         {
             ThumbFileId = thumbId, CameraFileId = cameraId,
-            Id = Guid.NewGuid(), CompanyId = companyId, UserId = userId, MeetingId = meetingId, Title = title, Source = source,
+            Id = recordingId, CompanyId = companyId, UserId = userId, MeetingId = meetingId, Title = title, Source = source,
             SourceUrl = sourceUrl?.Length > 1000 ? sourceUrl[..1000] : sourceUrl, StartedAt = start, DurationSeconds = Math.Max(0, duration),
             VideoFileId = videoId, AudioFileId = audioId == Guid.Empty ? null : audioId, Status = "transcribing",
             NotesTo = notesTo is "host" or "everyone" ? notesTo : null,
             Language = string.IsNullOrWhiteSpace(language) || language == "auto" ? null : language.Trim().ToLowerInvariant()[..Math.Min(language.Trim().Length, 16)],
             NoticeConfirmedAt = Utc(notice.ConfirmedAt), NoticeConfirmedBy = notice.UserId,
         };
-        notice.RecordingId = r.Id;
         _db.CollabRecordings.Add(r);
         await _db.SaveChangesAsync(ct);
         Process(r.Id);
