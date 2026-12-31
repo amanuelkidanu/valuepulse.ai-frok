@@ -6,6 +6,7 @@ import type { Collab } from "./collab";
 import { collabApi, copyText, duration, hue, initials, shortDate } from "./collab";
 import { openThread } from "./CollabMeetings";
 import { ActionItemChip, CreateItemsButton, recItems } from "./CollabWorkItems";
+import { askNotice, confirmNow, type Notice, NoticeFields, noticeLabel } from "./recordingNotice";
 
 const STATUS: Record<Collab.Recording["status"], string> = {
     uploaded: $L.l3314,
@@ -46,6 +47,8 @@ type Options = {
     title: string;
     /** meeting notes from the CollabIQ meeting page: record this tab (the call's audio), no countdown or bubble */
     meeting?: { id?: string; notesTo: string; language: string };
+    /** the recording notice, when the caller already asked for it; otherwise recordHere asks first */
+    notice?: Notice;
 };
 
 /** Floating controls in an always-on-top window (Chrome's Document Picture-in-Picture), so they stay visible over
@@ -93,6 +96,9 @@ setInterval(() => {
 
 export const recordHere = async (opts: Options, onDone: (r: Collab.Recording) => void) => {
     if (rec.phase != "idle") return;
+    // nothing is recorded until the person confirms the recording notice (the server refuses uploads without it)
+    const notice = opts.notice ?? (await askNotice());
+    if (!notice) return;
     let display: MediaStream;
     try {
         display = await navigator.mediaDevices.getDisplayMedia({
@@ -108,6 +114,14 @@ export const recordHere = async (opts: Options, onDone: (r: Collab.Recording) =>
         } as DisplayMediaStreamOptions);
     } catch {
         return; // the person closed the picker
+    }
+    let noticeId: string;
+    try {
+        noticeId = await notice.id;
+    } catch {
+        display.getTracks().forEach((t) => t.stop());
+        $U.toast.open({ type: "error", message: "The recording notice couldn't be saved, so recording didn't start. Try again." });
+        return;
     }
     const ctx = new AudioContext();
     const mix = ctx.createMediaStreamDestination();
@@ -229,6 +243,7 @@ export const recordHere = async (opts: Options, onDone: (r: Collab.Recording) =>
         form.append("title", rec.title);
         form.append("startedAt", startedAt.toISOString());
         form.append("durationSeconds", String(Math.round(rec.activeMs / 1000)));
+        form.append("noticeId", noticeId);
         for (const x of recorders) form.append(x.name, new Blob(x.parts, { type: x.type }), `${x.name}.webm`);
         if (thumb) form.append("thumb", thumb, "thumb.jpg");
         if (opts.meeting) {
@@ -284,7 +299,8 @@ const RecordSetup: m.ClosureComponent<SetupAttrs> = ({ attrs }) => {
     (attrs as Required<VPTypeApp.DialogAttributes>)._screen.size = "small";
     const o: Options = { camera: true, mic: true, title: "" };
     let preview: MediaStream | null = null,
-        camError = "";
+        camError = "",
+        noticeTicked = false;
     const startPreview = async () => {
         try {
             preview = await navigator.mediaDevices.getUserMedia({
@@ -347,6 +363,7 @@ const RecordSetup: m.ClosureComponent<SetupAttrs> = ({ attrs }) => {
                     />
                 </label>
                 <p data-hint>{$L.l3411}</p>
+                {m(NoticeFields, { ticked: noticeTicked, onchange: (v: boolean) => void (noticeTicked = v) })}
                 <div data-ask-actions>
                     <button type="button" onclick={() => $U.dialog.close(attrs)}>
                         {$L.l2733}
@@ -354,10 +371,13 @@ const RecordSetup: m.ClosureComponent<SetupAttrs> = ({ attrs }) => {
                     <button
                         type="button"
                         data-primary
+                        data-start-after-notice
+                        disabled={!noticeTicked}
                         onclick={() => {
+                            if (!noticeTicked) return;
                             stopPreview();
                             $U.dialog.close(attrs);
-                            recordHere(o, attrs.done);
+                            recordHere({ ...o, notice: confirmNow() }, attrs.done);
                         }}
                     >
                         <i class="vp:i-[solar--record-circle-bold]" /> {$L.l3412}
@@ -1431,6 +1451,11 @@ const Viewer: m.ClosureComponent<ViewerAttrs> = ({ attrs }) => {
                                     </>
                                 )}
                             </p>
+                            {r.noticeConfirmedAt && (
+                                <p data-notice-line>
+                                    <i class="vp:i-[solar--shield-check-linear]" /> {noticeLabel(r.noticeConfirmedAt, d.noticeBy ?? d.owner)}
+                                </p>
+                            )}
                         </div>
                         <div data-app-actions>
                             <div data-share-wrap>
@@ -1763,6 +1788,11 @@ export const CollabRecordings: m.ClosureComponent = () => {
                             {r.meetingId && (
                                 <span title={$L.l3454}>
                                     <i class="vp:i-[solar--videocamera-linear]" />
+                                </span>
+                            )}
+                            {r.noticeConfirmedAt && (
+                                <span data-notice-mark title={noticeLabel(r.noticeConfirmedAt, row.owner)}>
+                                    <i class="vp:i-[solar--shield-check-linear]" />
                                 </span>
                             )}
                         </span>

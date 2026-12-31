@@ -1,4 +1,5 @@
 import { needsPermission, parseServer } from "./hosts.js";
+import { confirmNotice, NOTICE_STATEMENT, noticePage, noticeText } from "./notice.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (id) => ["setup", "idle", "busy", "uploading"].forEach((x) => ($(x).hidden = x != id));
@@ -25,6 +26,10 @@ async function render() {
   }
   if (st?.state == "uploading") return show("uploading");
   show("idle");
+  // the notice is confirmed for each recording: the box starts unticked
+  $("noticeStatement").textContent = NOTICE_STATEMENT;
+  $("noticeOk").checked = false;
+  $("start").disabled = true;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   $("tabTitle").textContent = tab?.title || tab?.url || "This tab";
   if (st?.last) $("idleMsg").textContent = st.last;
@@ -58,19 +63,44 @@ $("save").onclick = async () => {
   }
 };
 
+$("noticeOk").onchange = () => ($("start").disabled = !$("noticeOk").checked);
+
+const copy = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    $("idleMsg").textContent = "Notice copied. Paste it in the meeting chat.";
+  } catch {
+    $("idleMsg").textContent = text;
+  }
+};
+$("copyNotice").onclick = () => copy(noticeText());
+$("copyNoticeLink").onclick = async () => {
+  // the notice page is served by the same CollabIQ the Companion is connected to
+  const { app, server } = await chrome.storage.local.get(["app", "server"]);
+  copy(noticeText(noticePage(app || new URL(server).origin)));
+};
+
 $("start").onclick = async () => {
+  // no recording without the confirmed notice
+  if (!$("noticeOk").checked) return ($("idleMsg").textContent = "Confirm the notice first.");
   $("start").disabled = true;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   try {
     // must run here, in the click: Chrome only hands out a tab stream for a user gesture
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-    const out = await chrome.runtime.sendMessage({ type: "start", streamId, title: tab.title || "Recording", url: tab.url, mic: $("mic").checked });
+    const { server, key } = await chrome.storage.local.get(["server", "key"]);
+    let noticeId;
+    try {
+      noticeId = await confirmNotice(server, key);
+    } catch (e) {
+      throw new Error(`The notice couldn't be saved, so recording didn't start. ${e.message}`);
+    }
+    const out = await chrome.runtime.sendMessage({ type: "start", streamId, noticeId, title: tab.title || "Recording", url: tab.url, mic: $("mic").checked });
     if (out?.error) throw new Error(out.error);
     if (out?.needMic) chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") });
   } catch (e) {
     $("idleMsg").textContent = e.message;
   }
-  $("start").disabled = false;
   render();
 };
 

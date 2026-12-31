@@ -9,7 +9,7 @@ The CollabIQ Companion is a Chrome extension. It records a meeting that runs in 
 
 - Use Google Chrome, version 116 or later, on a desktop computer.
 - The meeting must run in a Chrome tab, not in a desktop app.
-- Recording other people may need their consent. Always tell people you are recording.
+- Recording other people may need their permission where you are. Before each recording the extension asks you to confirm you told them (see below).
 
 ## Install the extension (once)
 
@@ -41,10 +41,12 @@ If the extension says **Can't reach CollabIQ at that address.** or **That key is
 1. Join the meeting in a Chrome tab and keep that tab active.
 2. Click the **CollabIQ Companion** icon. Under **Record this tab**, check the tab name.
 3. Leave **Include my microphone** ticked so your own voice is recorded.
-4. Click **● Start recording**.
-5. The first time, Chrome opens an **Allow the microphone** page. Allow it; Chrome asks once.
-6. The popup shows **Recording** and a timer. The tab keeps playing sound while you record.
-7. When the meeting ends, click the icon and click **■ Stop and upload**.
+4. Click **Copy notice** and paste it in the meeting chat (or read it out). **Copy with link** also adds a link to a general notice page on your company's CollabIQ.
+5. Tick **I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.** **● Start recording** stays disabled until you do, and the box is unticked again for each new recording. CollabIQ keeps your name and the time you confirmed with the recording; see [The recording notice](watch-a-recording.md#the-recording-notice).
+6. Click **● Start recording**.
+7. The first time, Chrome opens an **Allow the microphone** page. Allow it; Chrome asks once.
+8. The popup shows **Recording** and a timer. The tab keeps playing sound while you record.
+9. When the meeting ends, click the icon and click **■ Stop and upload**.
 
 The popup shows **Uploading…**. You can close it; the upload continues.
 

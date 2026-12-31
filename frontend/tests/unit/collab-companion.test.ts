@@ -26,7 +26,12 @@ describe("Companion: connect to your own CollabIQ address", () => {
     });
 
     it("keeps localhost and valuepulse.ai working without a prompt", () => {
-        for (const a of ["http://localhost:5276", "https://localhost:7771", "https://app.valuepulse.ai", "https://valuepulse.ai"])
+        for (const a of [
+            "http://localhost:5276",
+            "https://localhost:7771",
+            "https://app.valuepulse.ai",
+            "https://valuepulse.ai",
+        ])
             expect(needsPermission(parseServer(a).origin)).toBe(false);
         // look-alikes are not built in
         for (const a of ["https://valuepulse.ai.evil.example", "https://notvaluepulse.ai", "http://app.valuepulse.ai"])
@@ -41,7 +46,11 @@ describe("Companion: connect to your own CollabIQ address", () => {
     });
 
     it("declares optional host access for any site, and only localhost and valuepulse.ai up front", () => {
-        expect(manifest.host_permissions).toEqual(["http://localhost/*", "https://localhost/*", "https://*.valuepulse.ai/*"]);
+        expect(manifest.host_permissions).toEqual([
+            "http://localhost/*",
+            "https://localhost/*",
+            "https://*.valuepulse.ai/*",
+        ]);
         expect(manifest.optional_host_permissions).toEqual(["https://*/*", "http://*/*"]);
     });
 

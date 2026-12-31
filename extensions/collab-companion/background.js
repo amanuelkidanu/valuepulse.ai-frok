@@ -15,9 +15,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.type == "state") return reply(state);
     if (msg.type == "start") {
       if (state.state == "recording") return reply({ error: "Already recording." });
+      // the popup confirms the recording notice with CollabIQ first; without it nothing starts
+      if (!msg.noticeId) return reply({ error: "Confirm the recording notice first." });
       const { server, key } = await chrome.storage.local.get(["server", "key"]);
       await ensureOffscreen();
-      const out = await chrome.runtime.sendMessage({ target: "offscreen", type: "record", streamId: msg.streamId, mic: msg.mic, server, key, title: msg.title, url: msg.url });
+      const out = await chrome.runtime.sendMessage({ target: "offscreen", type: "record", streamId: msg.streamId, noticeId: msg.noticeId, mic: msg.mic, server, key, title: msg.title, url: msg.url });
       if (out?.error) return reply(out);
       state = { state: "recording", title: msg.title, startedAt: Date.now() };
       chrome.action.setBadgeText({ text: "REC" });
