@@ -18,7 +18,8 @@ namespace ValuePulse.Backend.API.Services.Collab;
 /// <item><c>Transcription:ApiKey</c>: bearer key; with the OpenAI address the OpenAI key settings are used. The OpenAI key
 ///   is never sent to another address.</item>
 /// <item><c>Transcription:MaxRequestBytes</c>: largest audio sent in one request, default 25 MB</item>
-/// <item><c>Transcription:ChunkSeconds</c>: length of each part when longer audio is split, default 600</item>
+/// <item><c>Transcription:ChunkSeconds</c>: longest part when longer audio is split, default 600. Parts are cut at the
+///   quietest moment shortly before that length, so a word or sentence is not cut in two.</item>
 /// </list>
 /// </summary>
 public sealed class SpeechToText
@@ -82,8 +83,8 @@ public sealed class SpeechToText
     }
 
     /// <summary>
-    /// A recording's timestamped transcript. Audio over <see cref="MaxRequestBytes"/> is split into parts of
-    /// <see cref="ChunkSeconds"/>; each part is transcribed in order and its times are shifted by the part's start.
+    /// A recording's timestamped transcript. Audio over <see cref="MaxRequestBytes"/> is split into parts of at most
+    /// <see cref="ChunkSeconds"/>, cut at quiet moments; each part is transcribed in order and its times are shifted by the part's start.
     /// A part that fails fails the whole transcript (no silent gaps).
     /// </summary>
     public async Task<List<CollabSegment>> TranscribeRecordingAsync(byte[] audio, string prompt, string? language, double durationSeconds, CancellationToken ct)
@@ -181,13 +182,23 @@ public interface IAudioChunker
 }
 
 /// <summary>
-/// Splits audio with ffmpeg: re-encoded to 16 kHz mono Opus (about 11 MB an hour) and cut into parts of
-/// <c>chunkSeconds</c>. The parts' start and end times come from ffmpeg's own segment list, so offsets are exact.
+/// Splits audio with ffmpeg: re-encoded to 16 kHz mono Opus (about 11 MB an hour) and cut into parts of at most
+/// <c>chunkSeconds</c>. Each cut is placed at the quietest moment in the last <see cref="SearchSeconds"/> before that
+/// length (a pause between words or sentences), so speech is not cut in two. The parts' start and end times come from
+/// ffmpeg's own segment list, so offsets are exact.
 /// </summary>
 public sealed class FfmpegAudioChunker : IAudioChunker
 {
     private readonly string _ffmpeg;
     public FfmpegAudioChunker(string? ffmpeg = null) { _ffmpeg = ffmpeg ?? "ffmpeg"; }
+
+    /// <summary>Loudness is measured in frames of this length.</summary>
+    public const double FrameSeconds = 0.01;
+    /// <summary>Width of the quiet moment looked for at a cut.</summary>
+    public const double QuietSeconds = 0.4;
+    /// <summary>How far before the longest part length a cut may move to find a quiet moment.</summary>
+    public const double SearchSeconds = 30;
+    private const int AnalysisRate = 8000;
 
     public async Task<IReadOnlyList<AudioChunk>> SplitAsync(byte[] audio, string ext, int chunkSeconds, CancellationToken ct)
     {
@@ -197,30 +208,15 @@ public sealed class FfmpegAudioChunker : IAudioChunker
         {
             var input = Path.Combine(dir, "in." + ext);
             await File.WriteAllBytesAsync(input, audio, ct);
-            var psi = new ProcessStartInfo(_ffmpeg) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, WorkingDirectory = dir };
-            foreach (var a in new[]
-            {
-                "-nostdin", "-loglevel", "error", "-y", "-i", input, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k",
-                "-f", "segment", "-segment_time", chunkSeconds.ToString(CultureInfo.InvariantCulture), "-reset_timestamps", "1",
-                "-segment_list", Path.Combine(dir, "parts.csv"), "-segment_list_type", "csv", Path.Combine(dir, "part%04d.ogg"),
-            }) psi.ArgumentList.Add(a);
-            Process p;
-            try { p = Process.Start(psi) ?? throw new InvalidOperationException(); }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                throw new SpeechToTextException(0, "Long recordings need ffmpeg on the server to be split for transcription.");
-            }
-            using (p)
-            {
-                var err = p.StandardError.ReadToEndAsync(ct);
-                await p.StandardOutput.ReadToEndAsync(ct);
-                await p.WaitForExitAsync(ct);
-                if (p.ExitCode != 0)
-                {
-                    var msg = await err;
-                    throw new SpeechToTextException(0, "The recording's audio could not be split for transcription." + (msg.Length > 0 ? " " + (msg.Length > 200 ? msg[..200] : msg).Trim() : ""));
-                }
-            }
+            var energy = await FrameEnergyAsync(input, dir, ct);
+            var cuts = ChooseCuts(energy, FrameSeconds, chunkSeconds, SearchSeconds, QuietSeconds);
+            var args = new List<string> { "-nostdin", "-loglevel", "error", "-y", "-i", input, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", "-f", "segment" };
+            // the segment muxer needs at least one cut; past the end it yields a single part
+            args.AddRange(cuts.Count > 0
+                ? new[] { "-segment_times", string.Join(",", cuts.Select(c => c.ToString("0.###", CultureInfo.InvariantCulture))) }
+                : new[] { "-segment_time", "1000000" });
+            args.AddRange(new[] { "-reset_timestamps", "1", "-segment_list", Path.Combine(dir, "parts.csv"), "-segment_list_type", "csv", Path.Combine(dir, "part%04d.ogg") });
+            await RunAsync(args, dir, null, ct);
             var chunks = new List<AudioChunk>();
             foreach (var line in await File.ReadAllLinesAsync(Path.Combine(dir, "parts.csv"), ct))
             {
@@ -237,6 +233,90 @@ public sealed class FfmpegAudioChunker : IAudioChunker
         finally
         {
             try { Directory.Delete(dir, true); } catch { /* temp files: best effort */ }
+        }
+    }
+
+    /// <summary>Mean square loudness of each <see cref="FrameSeconds"/> frame of the audio (decoded by ffmpeg to 8 kHz mono).</summary>
+    private async Task<double[]> FrameEnergyAsync(string input, string dir, CancellationToken ct)
+    {
+        var perFrame = (int)Math.Round(AnalysisRate * FrameSeconds);
+        var frames = new List<double>();
+        double sum = 0; var n = 0; var odd = -1;
+        await RunAsync(new[] { "-nostdin", "-loglevel", "error", "-i", input, "-vn", "-ac", "1", "-ar", AnalysisRate.ToString(CultureInfo.InvariantCulture), "-f", "s16le", "-" }, dir,
+            async stdout =>
+            {
+                var buf = new byte[64 * 1024];
+                int read;
+                while ((read = await stdout.ReadAsync(buf, ct)) > 0)
+                    for (var i = 0; i < read; i++)
+                    {
+                        if (odd < 0) { odd = buf[i]; continue; }
+                        double v = (short)(odd | (buf[i] << 8));
+                        odd = -1;
+                        sum += v * v;
+                        if (++n == perFrame) { frames.Add(sum / n); sum = 0; n = 0; }
+                    }
+            }, ct);
+        if (n > 0) frames.Add(sum / n);
+        return frames.ToArray();
+    }
+
+    /// <summary>
+    /// Where to cut audio whose loudness per frame is <paramref name="energy"/>: every part is at most
+    /// <paramref name="chunkSeconds"/> long, and each cut is the middle of the quietest <paramref name="quietSeconds"/> in
+    /// the last <paramref name="searchSeconds"/> before that limit (the latest one when several are equally quiet).
+    /// Returns the cut times in seconds; none when the audio fits in one part.
+    /// </summary>
+    public static List<double> ChooseCuts(IReadOnlyList<double> energy, double frameSeconds, double chunkSeconds, double searchSeconds, double quietSeconds)
+    {
+        var cuts = new List<double>();
+        var total = energy.Count;
+        var maxFrames = Math.Max(1, (int)Math.Floor(chunkSeconds / frameSeconds));
+        var searchFrames = Math.Max(1, Math.Min((int)Math.Round(searchSeconds / frameSeconds), maxFrames / 2));
+        var width = Math.Max(1, (int)Math.Round(quietSeconds / frameSeconds));
+        // prefix sums: the loudness of any window in O(1)
+        var prefix = new double[total + 1];
+        for (var i = 0; i < total; i++) prefix[i + 1] = prefix[i] + energy[i];
+        var start = 0;
+        while (total - start > maxFrames)
+        {
+            var limit = start + maxFrames;                       // the latest frame a cut may sit at
+            var from = Math.Max(start + width, limit - searchFrames);
+            int best = limit; var bestSum = double.MaxValue;
+            for (var c = limit; c >= from; c--)                  // c = cut frame, window centred on it
+            {
+                var lo = Math.Max(0, c - width / 2);
+                var hi = Math.Min(total, lo + width);
+                var s = prefix[hi] - prefix[lo];
+                if (s < bestSum) { bestSum = s; best = c; }
+            }
+            cuts.Add(Math.Round(best * frameSeconds, 3));
+            start = best;
+        }
+        return cuts;
+    }
+
+    private async Task RunAsync(IEnumerable<string> args, string dir, Func<Stream, Task>? readStdout, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo(_ffmpeg) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, WorkingDirectory = dir };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        Process p;
+        try { p = Process.Start(psi) ?? throw new InvalidOperationException(); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            throw new SpeechToTextException(0, "Long recordings need ffmpeg on the server to be split for transcription.");
+        }
+        using (p)
+        {
+            var err = p.StandardError.ReadToEndAsync(ct);
+            if (readStdout != null) await readStdout(p.StandardOutput.BaseStream);
+            else await p.StandardOutput.ReadToEndAsync(ct);
+            await p.WaitForExitAsync(ct);
+            if (p.ExitCode != 0)
+            {
+                var msg = await err;
+                throw new SpeechToTextException(0, "The recording's audio could not be split for transcription." + (msg.Length > 0 ? " " + (msg.Length > 200 ? msg[..200] : msg).Trim() : ""));
+            }
         }
     }
 }

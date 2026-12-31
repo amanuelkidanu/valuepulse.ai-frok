@@ -145,8 +145,9 @@ transcription server that implements OpenAI's `POST /v1/audio/transcriptions` AP
 | `TRANSCRIPTION_API_KEY` | optional bearer key for that server (with the default OpenAI address, `OPENAI_API_KEY` is used) |
 
 Spoken questions use `Transcription__QuestionModel` (default `gpt-4o-mini-transcribe`). Audio larger than one request
-(`Transcription__MaxRequestBytes`, default 25 MB, about 1¾ hours) is split with ffmpeg into 10-minute parts
-(`Transcription__ChunkSeconds`) that are transcribed one by one and joined with their times; the API image includes
+(`Transcription__MaxRequestBytes`, default 25 MB, about 1¾ hours) is split with ffmpeg into parts of at most 10 minutes
+(`Transcription__ChunkSeconds`), each cut at a pause so speech is not cut in two, that are transcribed one by one and
+joined with their times; the API image includes
 ffmpeg, a bare-metal install needs it on the `PATH`. Summaries are written by the model chosen for meeting notes, which is
 a separate setting (see [AI models](../README.md#ai-models)).
 
