@@ -104,8 +104,6 @@ public sealed class CollabAskAnswer
     public List<CollabAskClaim> Claims { get; set; } = new();
     public int RecordingsUsed { get; set; }
     public int EmailsUsed { get; set; }
-    /// <summary>The model's own JSON, kept for checking the checks.</summary>
-    public string? Raw { get; set; }
 }
 
 /// <summary>
@@ -146,7 +144,6 @@ public sealed class CollabCitedAskService
         if (numbered.Count == 0) return Finish(answer, new List<CollabAskClaim>(), recs.Count, 0);
 
         var raw = await _model.CompleteAsync(companyId, userId, Prompt(question, numbered), 1200, ct);
-        answer.Raw = raw;
         var drafts = ParseDrafts(raw);
         var claims = await VerifyAsync(companyId, userId, drafts, numbered, ct, question);
         return Finish(answer, claims, numbered.Count(p => p.Kind == "recording") == 0 ? 0 : recs.Count, emailPassages.Count);
@@ -446,11 +443,15 @@ public sealed class CollabCitedAskService
 
     public readonly record struct Tok(string Norm, int Start, int End);
 
-    /// <summary>Words, lower case, without punctuation; numbers without thousands commas or currency; number words as digits.</summary>
+    /// <summary>Words, lower case, without punctuation; numbers without thousands commas or currency. A spelled-out number
+    /// is one number, however many words it takes ("twenty five" and "twenty-five" are 25, "three hundred" is 300, "two
+    /// thousand five hundred" is 2500), and thousand, million and billion (also k, m, bn right after a figure) multiply the
+    /// number before them ("2.4 million" is 2400000), so a figure is only matched by the same figure.</summary>
     public static List<Tok> Tokens(string text)
     {
-        var list = new List<Tok>();
-        foreach (Match m in Regex.Matches(text ?? "", @"\d[\d,]*(?:\.\d+)?|[\p{L}][\p{L}\p{N}'’]*"))
+        text ??= "";
+        var raw = new List<Tok>();
+        foreach (Match m in Regex.Matches(text, @"\d[\d,]*(?:\.\d+)?|[\p{L}][\p{L}\p{N}'’]*"))
         {
             var w = m.Value.ToLowerInvariant().Replace("’", "'");
             if (char.IsDigit(w[0])) w = w.Replace(",", "");
@@ -458,20 +459,96 @@ public sealed class CollabCitedAskService
             {
                 if (w.EndsWith("'s")) w = w[..^2];
                 w = w.Trim('\'');
-                if (NumberWords.TryGetValue(w, out var n)) w = n;
             }
-            if (w.Length > 0) list.Add(new Tok(w, m.Index, m.Index + m.Length));
+            if (w.Length > 0) raw.Add(new Tok(w, m.Index, m.Index + m.Length));
+        }
+        var list = new List<Tok>();
+        for (var i = 0; i < raw.Count;)
+        {
+            decimal value; int used;
+            try { (value, used) = ReadNumber(text, raw, i); }
+            catch (OverflowException) { (value, used) = (0, 0); }
+            if (used == 0) { list.Add(raw[i]); i++; continue; }
+            list.Add(new Tok(value.ToString("0.############", CultureInfo.InvariantCulture), raw[i].Start, raw[i + used - 1].End));
+            i += used;
         }
         return list;
     }
 
-    private static readonly Dictionary<string, string> NumberWords = new()
+    private static readonly Dictionary<string, int> Units = new()
     {
-        ["one"] = "1", ["two"] = "2", ["three"] = "3", ["four"] = "4", ["five"] = "5", ["six"] = "6", ["seven"] = "7", ["eight"] = "8", ["nine"] = "9", ["ten"] = "10",
-        ["eleven"] = "11", ["twelve"] = "12", ["thirteen"] = "13", ["fourteen"] = "14", ["fifteen"] = "15", ["sixteen"] = "16", ["seventeen"] = "17", ["eighteen"] = "18",
-        ["nineteen"] = "19", ["twenty"] = "20", ["thirty"] = "30", ["forty"] = "40", ["fifty"] = "50", ["sixty"] = "60", ["seventy"] = "70", ["eighty"] = "80", ["ninety"] = "90",
-        ["hundred"] = "100",
+        ["zero"] = 0, ["one"] = 1, ["two"] = 2, ["three"] = 3, ["four"] = 4, ["five"] = 5, ["six"] = 6, ["seven"] = 7, ["eight"] = 8, ["nine"] = 9,
     };
+    private static readonly Dictionary<string, int> Teens = new()
+    {
+        ["ten"] = 10, ["eleven"] = 11, ["twelve"] = 12, ["thirteen"] = 13, ["fourteen"] = 14, ["fifteen"] = 15, ["sixteen"] = 16, ["seventeen"] = 17,
+        ["eighteen"] = 18, ["nineteen"] = 19,
+    };
+    private static readonly Dictionary<string, int> Tens = new()
+    {
+        ["twenty"] = 20, ["thirty"] = 30, ["forty"] = 40, ["fifty"] = 50, ["sixty"] = 60, ["seventy"] = 70, ["eighty"] = 80, ["ninety"] = 90,
+    };
+    private static readonly Dictionary<string, decimal> Scales = new()
+    {
+        ["thousand"] = 1_000m, ["million"] = 1_000_000m, ["billion"] = 1_000_000_000m,
+    };
+    /// <summary>Short scale letters written right after a figure ("5k", "2.4m", "3bn").</summary>
+    private static readonly Dictionary<string, decimal> ScaleSuffixes = new()
+    {
+        ["k"] = 1_000m, ["m"] = 1_000_000m, ["mn"] = 1_000_000m, ["bn"] = 1_000_000_000m,
+    };
+
+    /// <summary>Only spaces or one hyphen between two words of a number ("twenty-five"); a comma or other mark ends it.</summary>
+    private static bool Joined(string text, Tok a, Tok b)
+    {
+        var gap = text[a.End..b.Start];
+        return gap.Length > 0 && gap.Trim().Length == 0 || gap.Trim() == "-";
+    }
+
+    /// <summary>The number starting at token <paramref name="i"/>, read across words that make one number, and how many
+    /// tokens it takes (0 when the token does not start a number).</summary>
+    private static (decimal Value, int Used) ReadNumber(string text, List<Tok> t, int i)
+    {
+        var first = t[i].Norm;
+        var k = i;
+        decimal total = 0, group;
+        decimal lastScale = decimal.MaxValue;
+        string last; // unit | teen | ten | hundred | scale | figure
+        if (char.IsDigit(first[0]))
+        {
+            if (!decimal.TryParse(first, NumberStyles.Number, CultureInfo.InvariantCulture, out group)) return (0, 0);
+            last = "figure";
+            k++;
+            if (k < t.Count && t[k].Start == t[k - 1].End && ScaleSuffixes.TryGetValue(t[k].Norm, out var suffix))
+                return (group * suffix, 2);
+        }
+        else if (Units.TryGetValue(first, out var u)) { group = u; last = "unit"; k++; }
+        else if (Teens.TryGetValue(first, out var te)) { group = te; last = "teen"; k++; }
+        else if (Tens.TryGetValue(first, out var tn)) { group = tn; last = "ten"; k++; }
+        else if (first == "hundred") { group = 100; last = "hundred"; k++; }
+        else if (Scales.TryGetValue(first, out var sc)) { total = sc; group = 0; lastScale = sc; last = "scale"; k++; }
+        else return (0, 0);
+
+        while (k < t.Count && Joined(text, t[k - 1], t[k]))
+        {
+            var w = t[k].Norm;
+            var step = 1;
+            // "three hundred and five", "two thousand and ten"
+            if (w == "and" && last is "hundred" or "scale" && k + 1 < t.Count && Joined(text, t[k], t[k + 1])
+                && (Units.ContainsKey(t[k + 1].Norm) || Teens.ContainsKey(t[k + 1].Norm) || Tens.ContainsKey(t[k + 1].Norm)))
+            { w = t[k + 1].Norm; step = 2; }
+            if (Units.TryGetValue(w, out var uu) && last is "ten" or "hundred" or "scale")
+            { group += uu; last = "unit"; }
+            else if (Teens.TryGetValue(w, out var tt) && last is "hundred" or "scale") { group += tt; last = "teen"; }
+            else if (Tens.TryGetValue(w, out var nn) && last is "hundred" or "scale") { group += nn; last = "ten"; }
+            else if (w == "hundred" && step == 1 && last is "unit" or "teen" or "figure" && group > 0 && group < 100) { group *= 100; last = "hundred"; }
+            else if (step == 1 && Scales.TryGetValue(w, out var s2) && s2 < lastScale && last is not "scale")
+            { total += (group == 0 ? 1 : group) * s2; group = 0; lastScale = s2; last = "scale"; }
+            else break;
+            k += step;
+        }
+        return (total + group, k - i);
+    }
 
     private static readonly Dictionary<string, string> Months = new()
     {
@@ -491,10 +568,11 @@ public sealed class CollabCitedAskService
     public static List<string> Material(string claim)
     {
         var set = new List<string>();
-        foreach (Match m in Regex.Matches(claim ?? "", @"\d[\d,]*(?:\.\d+)?|[\p{L}][\p{L}\p{N}'’]*"))
+        claim ??= "";
+        foreach (var t in Tokens(claim))
         {
-            var raw = m.Value;
-            var w = Tokens(raw).FirstOrDefault().Norm;
+            var raw = claim[t.Start..t.End];
+            var w = t.Norm;
             if (string.IsNullOrEmpty(w)) continue;
             if (Months.TryGetValue(w, out var full)) w = full;
             var isNumber = char.IsDigit(w[0]);

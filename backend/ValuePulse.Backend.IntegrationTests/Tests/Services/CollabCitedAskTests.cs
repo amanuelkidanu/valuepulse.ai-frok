@@ -204,4 +204,62 @@ public sealed class CollabCitedAskTests : IDisposable
             .Should().Equal("hazel", "tuesday", "12", "january", "2400", "40");
         CollabCitedAskService.Material("The team may revisit it.").Should().BeEmpty();
     }
+
+    private static CollabAskPassage Said(string text) => new()
+    {
+        Id = "R1", Kind = "recording", RecordingId = Guid.NewGuid(), RecordingTitle = "Supplier review", Segments = new() { new CollabSegment(100, 110, text) }, Text = text,
+    };
+
+    /// <summary>The figure check reads a spelled-out number as one number and a scale word as part of it, so a wrong figure
+    /// fails even when the model's own check says yes.</summary>
+    [Theory]
+    [InlineData("We logged twenty five complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 5 complaints last month.")]
+    [InlineData("We logged twenty-five complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 20 complaints last month.")]
+    [InlineData("We logged three hundred complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 3 complaints last month.")]
+    [InlineData("We logged forty five complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 40 complaints last month.")]
+    [InlineData("Revenue from the Harbour line reached 2.4 million last year.", "Revenue from the Harbour line reached 2.4 billion last year.")]
+    [InlineData("Revenue from the Harbour line reached 2.4 million last year.", "Revenue from the Harbour line reached 2.4 last year.")]
+    [InlineData("Revenue from the Harbour line reached two thousand five hundred last year.", "Revenue from the Harbour line reached 2000 last year.")]
+    [InlineData("Revenue from the Harbour line reached 2.4m last year.", "Revenue from the Harbour line reached 2.4 thousand last year.")]
+    public async Task A_wrong_figure_is_not_supported_however_the_number_is_written(string source, string claim)
+    {
+        var svc = new CollabCitedAskService(null!, _w.Mail, new Model(""), Microsoft.Extensions.Logging.Abstractions.NullLogger<CollabCitedAskService>.Instance);
+        var claims = await svc.VerifyAsync(Company, Nadia, new[] { new CollabAskDraftClaim(claim, new[] { new CollabAskDraftCite("R1", source) }) }, new[] { Said(source) }, default);
+        claims[0].Status.Should().Be("unsupported");
+        claims[0].Citations.Should().BeEmpty();
+        claims[0].Reason.Should().StartWith("not in the cited words");
+    }
+
+    [Theory]
+    [InlineData("We logged twenty five complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 25 complaints last month.")]
+    [InlineData("We logged three hundred and five complaints from Saltmarsh Riders last month.", "Saltmarsh Riders logged 305 complaints last month.")]
+    [InlineData("Revenue from the Harbour line reached 2.4 million last year.", "Revenue from the Harbour line reached 2,400,000 last year.")]
+    [InlineData("Revenue from the Harbour line reached $2.4M last year.", "Revenue from the Harbour line reached 2.4 million last year.")]
+    [InlineData("Revenue from the Harbour line reached two thousand five hundred last year.", "Revenue from the Harbour line reached 2,500 last year.")]
+    public async Task The_same_figure_written_another_way_is_supported(string source, string claim)
+    {
+        var svc = new CollabCitedAskService(null!, _w.Mail, new Model(""), Microsoft.Extensions.Logging.Abstractions.NullLogger<CollabCitedAskService>.Instance);
+        var claims = await svc.VerifyAsync(Company, Nadia, new[] { new CollabAskDraftClaim(claim, new[] { new CollabAskDraftCite("R1", source) }) }, new[] { Said(source) }, default);
+        claims[0].Status.Should().Be("supported", claims[0].Reason);
+        claims[0].Citations.Should().ContainSingle();
+    }
+
+    [Fact]
+    public void Separate_numbers_stay_separate()
+    {
+        CollabCitedAskService.Tokens("five, six and seven boxes; twenty twenty").Select(t => t.Norm)
+            .Should().Equal("5", "6", "and", "7", "boxes", "20", "20");
+        CollabCitedAskService.Material("We moved twenty five crates and 2.4 million euros.").Should().Equal("25", "2400000");
+    }
+
+    [Fact]
+    public async Task More_than_five_named_recordings_are_refused_before_anything_is_read()
+    {
+        var ids = Enumerable.Range(0, 5).Select(i => _w.Recording(Company, Nadia, $"Depot {i}", Transcript, Array.Empty<string>())).Append(_rec).ToList();
+        var model = new Model(Answer());
+        var ask = () => _w.Service(model).AskAsync(Company, Nadia, new CollabCitedAskInput { Question = "Tidewater complaints?", RecordingIds = ids }, default);
+        (await ask.Should().ThrowAsync<CollabException>()).Which.Status.Should().Be(400);
+        model.Prompts.Should().BeEmpty();
+        _w.Mail.Opened.Should().BeEmpty();
+    }
 }
