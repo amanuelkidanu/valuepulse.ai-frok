@@ -2571,6 +2571,7 @@ namespace ValuePulse.Backend.API.Migrations
                         .HasColumnType("timestamp without time zone");
 
                     b.Property<Guid?>("RecordingId")
+                        .IsConcurrencyToken()
                         .HasColumnType("uuid");
 
                     b.Property<string>("Source")
