@@ -26,12 +26,13 @@ The CollabIQ Companion is a Chrome extension. It records a meeting that runs in 
 2. Click **Copy** to copy the key. The key is shown once. Keep it private: it can upload recordings as you.
 3. Note the address shown in the dialog ("paste it in the extension with this address").
 4. Click the **CollabIQ Companion** icon in Chrome.
-5. Paste the address into **valuepulse address** and the key into **Companion key**.
+5. Paste the address into **CollabIQ address** and the key into **Companion key**.
 6. Click **Connect**.
+7. If your company runs valuepulse on its own domain (for example `https://collab.example.com/api`), Chrome asks whether **CollabIQ Companion** may access that site. Click **Allow**. Chrome asks once per site; the extension gets access only to the address you entered. Addresses on `localhost` or ending in `valuepulse.ai` don't need this step.
 
-If the extension says **Can't reach valuepulse at that address.** or **That key isn't valid.**, check the address and create a new key.
+If the extension says **Can't reach CollabIQ at that address.** or **That key isn't valid.**, check the address and create a new key. If you clicked **Deny** in Chrome's prompt, click **Connect** again and choose **Allow**.
 
-> **Note:** The extension can only connect to valuepulse addresses ending in `valuepulse.ai` (or `localhost`). If your company runs valuepulse on its own domain, the extension can't connect and shows **Can't reach ValuePulse at that address.**
+> **Note for IT:** The download is an unpacked extension. To install it for everyone, package it and force-install it with Chrome's `ExtensionInstallForcelist` (or `ExtensionSettings`) policy from a location you host. Each person still allows access to your CollabIQ address once when they connect, and that address must not be in a `runtime_blocked_hosts` policy.
 
 > **Note:** A key only works if your role has the **CollabIQ Companion** permission. Without it, the extension says **That key isn't valid.** Ask an admin to add the permission in **Settings** › **Access Management**.
 

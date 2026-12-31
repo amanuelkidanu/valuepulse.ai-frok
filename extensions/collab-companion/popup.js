@@ -1,3 +1,5 @@
+import { needsPermission, parseServer } from "./hosts.js";
+
 const $ = (id) => document.getElementById(id);
 const show = (id) => ["setup", "idle", "busy", "uploading"].forEach((x) => ($(x).hidden = x != id));
 let ticker;
@@ -29,17 +31,30 @@ async function render() {
 }
 
 $("save").onclick = async () => {
-  const server = $("server").value.trim().replace(/\/+$/, "");
+  const parsed = parseServer($("server").value);
   const key = $("key").value.trim();
+  if (parsed.error) return ($("setupMsg").textContent = parsed.error);
+  const { server, pattern, origin } = parsed;
+  // your own CollabIQ address: Chrome asks once to allow this one site (asked before anything else in the click, or Chrome refuses to prompt)
+  if (needsPermission(origin)) {
+    let allowed = false;
+    try {
+      allowed = await chrome.permissions.request({ origins: [pattern] });
+    } catch {
+      allowed = false;
+    }
+    if (!allowed)
+      return ($("setupMsg").textContent = `The Companion needs access to ${new URL(origin).hostname} to send recordings there. Click Connect and choose Allow.`);
+  }
   $("setupMsg").textContent = "Checking…";
   try {
     const r = await fetch(`${server}/collab/companion/hello`, { headers: { "X-Collab-Companion": key } });
-    if (!r.ok) throw new Error(r.status == 401 ? "That key isn't valid." : `ValuePulse answered ${r.status}.`);
+    if (!r.ok) throw new Error(r.status == 401 ? "That key isn't valid." : `CollabIQ answered ${r.status}.`);
     const me = await r.json();
     await chrome.storage.local.set({ server, key, who: me.name });
     render();
   } catch (e) {
-    $("setupMsg").textContent = e.message.includes("fetch") ? "Can't reach ValuePulse at that address." : e.message;
+    $("setupMsg").textContent = e.message.includes("fetch") ? "Can't reach CollabIQ at that address." : e.message;
   }
 };
 
