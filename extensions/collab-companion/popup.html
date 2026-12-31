@@ -22,6 +22,10 @@
   @keyframes b { 50% { opacity: .3; } }
   .timer { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; }
   a { color: var(--p); }
+  .notice { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  .notice button { padding: 5px 10px; font-size: 12px; }
+  .confirm { align-items: flex-start; font-size: 12px; color: var(--fg); }
+  .confirm input { margin-top: 2px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -38,8 +42,13 @@
   <div class="mute">Record this tab</div>
   <div class="tab" id="tabTitle">…</div>
   <label class="row"><input id="mic" type="checkbox" checked> Include my microphone</label>
-  <button class="primary" id="start">● Start recording</button>
-  <p class="mute" id="idleMsg">Tell people you're recording. The tab keeps playing sound while recording.</p>
+  <div class="notice">
+    <div class="mute">Before you record, tell everyone in the meeting. Paste this in the meeting chat:</div>
+    <div class="row"><button id="copyNotice" type="button">Copy notice</button><button id="copyNoticeLink" type="button">Copy with link</button></div>
+    <label class="row confirm"><input id="noticeOk" type="checkbox"> <span id="noticeStatement"></span></label>
+  </div>
+  <button class="primary" id="start" disabled>● Start recording</button>
+  <p class="mute" id="idleMsg">CollabIQ keeps your name and the time you confirmed with the recording. The tab keeps playing sound while recording.</p>
   <p class="mute"><a href="#" id="open">Open my recordings</a> · <a href="#" id="disconnect">Disconnect</a></p>
 </main>
 <main id="busy" hidden>

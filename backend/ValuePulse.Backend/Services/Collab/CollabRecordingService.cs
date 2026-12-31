@@ -80,14 +80,48 @@ public sealed partial class CollabRecordingService
 
     private static string Hash(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
 
+    // ---- recording notice ----
+
+    /// <summary>The wording the person confirms before recording. User-confirmed notice only: not participants' consent.</summary>
+    public const string NoticeStatement = "I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.";
+    public const string NoticeWording = "v1";
+    /// <summary>How long a confirmation can wait for its recording (a long meeting is recorded, then uploaded).</summary>
+    public static readonly TimeSpan NoticeValidFor = TimeSpan.FromHours(24);
+
+    /// <summary>Records who confirmed the recording notice and when (server time). The id goes with the upload.</summary>
+    public async Task<object> ConfirmNoticeAsync(long companyId, long userId, string source, CancellationToken ct)
+    {
+        var n = new CollabRecordingNoticeDb
+        {
+            Id = Guid.NewGuid(), CompanyId = companyId, UserId = userId, ConfirmedAt = DateTime.UtcNow,
+            Source = source == "companion" ? "companion" : "browser", Wording = NoticeWording,
+        };
+        _db.CollabRecordingNotices.Add(n);
+        await _db.SaveChangesAsync(ct);
+        return new { noticeId = n.Id, confirmedAt = Utc(n.ConfirmedAt), statement = NoticeStatement };
+    }
+
+    /// <summary>The person's own, recent, unused confirmation, or a refusal: no recording is stored without one.</summary>
+    private async Task<CollabRecordingNoticeDb> NoticeForUploadAsync(long companyId, long userId, Guid? noticeId, CancellationToken ct)
+    {
+        const string ask = "Confirm the recording notice before recording: you host the meeting or have the host's permission, and you told participants it is being recorded and transcribed.";
+        if (noticeId is not Guid nid) throw new CollabException(400, ask);
+        var n = await _db.CollabRecordingNotices.FirstOrDefaultAsync(x => x.Id == nid, ct);
+        if (n == null || n.CompanyId != companyId || n.UserId != userId) throw new CollabException(400, ask);
+        if (n.RecordingId != null) throw new CollabException(400, "This recording notice was already used for another recording. " + ask);
+        if (Utc(n.ConfirmedAt) < DateTime.UtcNow - NoticeValidFor) throw new CollabException(400, "This recording notice has expired. " + ask);
+        return n;
+    }
+
     // ---- upload ----
 
     public async Task<object> UploadAsync(long companyId, long userId, string? title, DateTime? startedAt, int duration, string source, string? sourceUrl,
         IFormFile video, IFormFile? audio, Guid? meetingId, CancellationToken ct, IFormFile? thumb = null, IFormFile? camera = null,
-        string? notesTo = null, string? language = null)
+        string? notesTo = null, string? language = null, Guid? noticeId = null)
     {
         if (video.Length == 0) throw new CollabException(400, "The recording is empty.");
         if (video.Length > MaxVideoBytes) throw new CollabException(413, "Recordings are limited to 2 GB.");
+        var notice = await NoticeForUploadAsync(companyId, userId, noticeId, ct);
         var start = DateTime.SpecifyKind((startedAt ?? DateTime.UtcNow).ToUniversalTime(), DateTimeKind.Utc);
         title = Clean(title);
         // a meeting captured by the Companion during one of the user's CollabIQ meetings belongs to it (a screen video
@@ -136,7 +170,9 @@ public sealed partial class CollabRecordingService
             VideoFileId = videoId, AudioFileId = audioId == Guid.Empty ? null : audioId, Status = "transcribing",
             NotesTo = notesTo is "host" or "everyone" ? notesTo : null,
             Language = string.IsNullOrWhiteSpace(language) || language == "auto" ? null : language.Trim().ToLowerInvariant()[..Math.Min(language.Trim().Length, 16)],
+            NoticeConfirmedAt = Utc(notice.ConfirmedAt), NoticeConfirmedBy = notice.UserId,
         };
+        notice.RecordingId = r.Id;
         _db.CollabRecordings.Add(r);
         await _db.SaveChangesAsync(ct);
         Process(r.Id);
@@ -189,7 +225,8 @@ public sealed partial class CollabRecordingService
             if (!string.IsNullOrWhiteSpace(notes.Title) && r.MeetingId == null && (r.Title is "Recording" or "Instant meeting" || System.Text.RegularExpressions.Regex.IsMatch(r.Title, @"^(screen|window|web-contents)[:/]|localhost|^Entire screen", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
                 r.Title = notes.Title!.Trim().Trim('"');
             var folder = await CollabFolders.GetAsync(_db, _files, r.CompanyId, r.UserId, CollabFolders.Notes, ct);
-            var doc = NotesDoc(r, notes, segments);
+            var noticeBy = r.NoticeConfirmedBy is long nb ? await _db.Users.Where(u => u.Id == nb).Select(u => u.Name ?? u.Email).FirstOrDefaultAsync(ct) : null;
+            var doc = NotesDoc(r, notes, segments, noticeBy);
             // processed again: the new notes replace the old document (which goes to WorkIQ's trash)
             if (r.NotesFileId is Guid old && await _db.WorkIqFiles.FirstOrDefaultAsync(f => f.Id == old, ct) is { } oldFile) oldFile.TrashedAt = DateTime.UtcNow;
             using (var ms = new MemoryStream(WorkFiles.Docx(doc)))
@@ -317,7 +354,11 @@ public sealed partial class CollabRecordingService
         catch { return new Notes { Summary = raw.Trim() }; }
     }
 
-    private static WorkDoc NotesDoc(CollabRecordingDb r, Notes n, List<CollabSegment> segments)
+    /// <summary>"Recording notice confirmed by NAME, 30 Dec 2026, 14:02 UTC", or null for recordings made before notices.</summary>
+    public static string? NoticeLine(CollabRecordingDb r, string? name) =>
+        r.NoticeConfirmedAt is DateTime at ? $"Recording notice confirmed by {(string.IsNullOrWhiteSpace(name) ? "the person who recorded" : name)}, {Utc(at):d MMM yyyy, HH:mm} UTC" : null;
+
+    private static WorkDoc NotesDoc(CollabRecordingDb r, Notes n, List<CollabSegment> segments, string? noticeBy = null)
     {
         string Bullets(IEnumerable<string> items, string empty) { var l = items.Where(x => !string.IsNullOrWhiteSpace(x)).ToList(); return l.Count == 0 ? empty : string.Join("\n", l.Select(x => "- " + x)); }
         var doc = new WorkDoc
@@ -336,6 +377,8 @@ public sealed partial class CollabRecordingService
         });
         if (n.Questions.Count > 0) doc.Sections.Add(new WorkSection { Heading = "Open questions", Markdown = Bullets(n.Questions, "") });
         doc.Sections.Add(new WorkSection { Heading = "Transcript", Markdown = string.Join("\n\n", segments.Select(s => $"**{Clock(s.Start)}** {s.Text}")) });
+        if (NoticeLine(r, noticeBy) is { } line)
+            doc.Sections.Add(new WorkSection { Heading = "Recording notice", Markdown = line + ". This is the recorder's own confirmation that they host the meeting or have the host's permission and told participants it was being recorded and transcribed." });
         return doc;
     }
 
@@ -380,6 +423,8 @@ public sealed partial class CollabRecordingService
         {
             recording = shown.Trimmed ? Dto(r, true, shown.Summary) : Dto(r), transcript, notes, owner, mine = r.UserId == userId, meeting, comments, viewers = await ViewersAsync(r, userId, ct),
             trims = await TrimStateAsync(r, userId, ct), summaryPending = shown.Pending,
+            noticeBy = r.NoticeConfirmedBy == null ? null : r.NoticeConfirmedBy == r.UserId ? owner
+                : await _db.Users.Where(u => u.Id == r.NoticeConfirmedBy).Select(u => u.Name ?? u.Email).FirstOrDefaultAsync(ct),
         };
     }
 
@@ -546,5 +591,6 @@ public sealed partial class CollabRecordingService
         id = r.Id, title = r.Title, source = r.Source, sourceUrl = r.SourceUrl, startedAt = Utc(r.StartedAt), durationSeconds = r.DurationSeconds,
         meetingId = r.MeetingId, videoFileId = r.VideoFileId, notesFileId = trimmed ? null : r.NotesFileId, summary = trimmed ? trimmedSummary : r.Summary, status = r.Status, error = r.Error,
         createdDate = Utc(r.CreatedDate), userId = r.UserId, hasThumb = r.ThumbFileId != null, hasCamera = r.CameraFileId != null, visibility = r.Visibility, viewCount = r.ViewCount,
+        noticeConfirmedAt = r.NoticeConfirmedAt == null ? (DateTime?)null : Utc(r.NoticeConfirmedAt.Value), noticeConfirmedBy = r.NoticeConfirmedBy,
     };
 }

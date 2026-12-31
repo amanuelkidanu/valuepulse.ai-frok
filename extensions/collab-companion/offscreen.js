@@ -61,6 +61,7 @@ async function stop() {
   form.append("startedAt", job.startedAt);
   form.append("durationSeconds", String(Math.round((Date.now() - job.t0) / 1000)));
   form.append("source", job.url || "");
+  form.append("noticeId", job.noticeId || "");
   form.append("video", video, "recording.webm");
   form.append("audio", audio, "audio.webm");
   try {
