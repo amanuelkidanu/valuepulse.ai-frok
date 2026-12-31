@@ -84,12 +84,17 @@ public sealed partial class CollabRecordingService
         CollabTrims.Apply(Segments(r), await CutsAsync(r.Id, ct));
 
     /// <summary>Recordings the person may ask about, with their transcripts (skipped ranges removed): the ones named, each
-    /// checked like opening it (not shared → 403), or else the most recent ones they can see.</summary>
+    /// checked like opening it (not shared → 403; more than <paramref name="max"/> → 400), or else the most recent ones they can see.</summary>
     public async Task<List<(CollabRecordingDb Recording, List<CollabSegment> Segments)>> AskableAsync(long companyId, long userId, IReadOnlyCollection<Guid>? ids, int max, CancellationToken ct)
     {
         var rows = new List<CollabRecordingDb>();
         if (ids is { Count: > 0 })
-            foreach (var id in ids.Distinct().Take(max)) rows.Add(await VisibleAsync(companyId, userId, id, ct));
+        {
+            // more than the limit is refused, not cut: every named recording is checked, none silently left out
+            var named = ids.Distinct().ToList();
+            if (named.Count > max) throw new CollabException(400, $"Ask about at most {max} recordings at a time.");
+            foreach (var id in named) rows.Add(await VisibleAsync(companyId, userId, id, ct));
+        }
         else
             rows = await (await VisibleQueryAsync(companyId, userId, ct)).Where(x => x.Transcript != null).OrderByDescending(x => x.StartedAt).Take(max).ToListAsync(ct);
         var list = new List<(CollabRecordingDb, List<CollabSegment>)>();

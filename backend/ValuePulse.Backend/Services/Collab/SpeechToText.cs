@@ -20,7 +20,8 @@ namespace ValuePulse.Backend.API.Services.Collab;
 /// <item><c>Transcription:MaxRequestBytes</c>: largest audio sent in one request, default 25 MB</item>
 /// <item><c>Transcription:ChunkSeconds</c>: longest part when longer audio is split, default 600. Parts are cut at the
 ///   quietest moment shortly before that length, so a word or sentence is not cut in two.</item>
-/// <item><c>Transcription:TimeoutSeconds</c>: how long one request may take, default 600</item>
+/// <item><c>Transcription:TimeoutSeconds</c>: how long one recording request (one part) may take, default 600</item>
+/// <item><c>Transcription:QuestionTimeoutSeconds</c>: how long a spoken question may take, default 90</item>
 /// </list>
 /// With OpenAI, audio is split only when it is over <c>MaxRequestBytes</c>. With a server you run, audio longer than
 /// <c>ChunkSeconds</c> is also split, so one request never holds an hour of audio on a slower server.
@@ -28,6 +29,7 @@ namespace ValuePulse.Backend.API.Services.Collab;
 public sealed class SpeechToText
 {
     public const string OpenAiBaseUrl = "https://api.openai.com/v1";
+    public const string Unreachable = "The speech-to-text server could not be reached.";
     // the time limit is per request (Transcription:TimeoutSeconds), not on the client
     private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
@@ -48,7 +50,7 @@ public sealed class SpeechToText
     {
         _cfg = cfg; _log = log;
         _http = handler == null ? SharedHttp : new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
-        _chunker = chunker ?? new FfmpegAudioChunker();
+        _chunker = chunker ?? new FfmpegAudioChunker(null, log);
     }
 
     private string? Setting(string key) => _cfg[key] is { } v && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
@@ -62,6 +64,8 @@ public sealed class SpeechToText
     public long MaxRequestBytes => long.TryParse(Setting("Transcription:MaxRequestBytes"), out var b) && b > 0 ? b : 25L * 1024 * 1024;
     public int ChunkSeconds => int.TryParse(Setting("Transcription:ChunkSeconds"), out var s) && s >= 30 ? s : 600;
     public int TimeoutSeconds => int.TryParse(Setting("Transcription:TimeoutSeconds"), out var t) && t >= 1 ? t : 600;
+    /// <summary>A spoken question is short and someone is waiting for it: its own, shorter limit.</summary>
+    public int QuestionTimeoutSeconds => int.TryParse(Setting("Transcription:QuestionTimeoutSeconds"), out var t) && t >= 1 ? t : 90;
 
     /// <summary>The bearer key for the configured server, or null (no Authorization header).</summary>
     public string? ApiKey => Setting("Transcription:ApiKey")
@@ -70,9 +74,13 @@ public sealed class SpeechToText
     /// <summary>OpenAI needs a key; a server you run may not.</summary>
     public bool IsReady => !UsesOpenAi || ApiKey != null;
 
-    /// <summary>One request: the server's JSON answer. Throws <see cref="SpeechToTextException"/> on an error answer.</summary>
-    public async Task<JsonDocument> SendAsync(byte[] audio, string fileName, string mime, IEnumerable<KeyValuePair<string, string>> fields, CancellationToken ct)
+    /// <summary>One request: the server's JSON answer. Throws <see cref="SpeechToTextException"/> on an error answer, when
+    /// the server can't be reached, or when it takes longer than the limit (<see cref="TimeoutSeconds"/>, or
+    /// <see cref="QuestionTimeoutSeconds"/> with <paramref name="question"/>).</summary>
+    public async Task<JsonDocument> SendAsync(byte[] audio, string fileName, string mime, IEnumerable<KeyValuePair<string, string>> fields, CancellationToken ct, bool question = false)
     {
+        var seconds = question ? QuestionTimeoutSeconds : TimeoutSeconds;
+        var setting = question ? "Transcription:QuestionTimeoutSeconds" : "Transcription:TimeoutSeconds";
         using var form = new MultipartFormDataContent();
         var file = new ByteArrayContent(audio);
         file.Headers.ContentType = new MediaTypeHeaderValue(mime);
@@ -81,7 +89,7 @@ public sealed class SpeechToText
         using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = form };
         if (ApiKey is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(TimeoutSeconds));
+        limit.CancelAfter(TimeSpan.FromSeconds(seconds));
         HttpResponseMessage res;
         string body;
         try
@@ -91,8 +99,14 @@ public sealed class SpeechToText
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            _log.LogWarning("Speech-to-text: no answer from {Endpoint} within {Seconds}s", Endpoint, TimeoutSeconds);
-            throw new SpeechToTextException(504, $"The speech-to-text server did not answer within {TimeoutSeconds} s (Transcription:TimeoutSeconds).");
+            _log.LogWarning("Speech-to-text: no answer from {Endpoint} within {Seconds}s", Endpoint, seconds);
+            throw new SpeechToTextException(504, $"The speech-to-text server did not answer within {seconds} s ({setting}).");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            // the detail (address, socket error) goes to the server log only; people see that the server was not reached
+            _log.LogWarning(ex, "Speech-to-text: {Endpoint} could not be reached", Endpoint);
+            throw new SpeechToTextException(503, Unreachable);
         }
         using var owned = res;
         if (!res.IsSuccessStatusCode)
@@ -116,7 +130,7 @@ public sealed class SpeechToText
     /// <summary>
     /// A recording's timestamped transcript. Audio that <see cref="ShouldSplit"/> is split into parts of at most
     /// <see cref="ChunkSeconds"/>, cut at quiet moments; each part is transcribed in order and its times are shifted by
-    /// the part's start. A part that fails fails the whole transcript (no silent gaps).
+    /// the part's start. A part that fails fails the whole transcript; a failed part is never skipped silently.
     /// </summary>
     public async Task<List<CollabSegment>> TranscribeRecordingAsync(byte[] audio, string prompt, string? language, double durationSeconds, CancellationToken ct)
     {
@@ -140,7 +154,7 @@ public sealed class SpeechToText
             try { all.AddRange(await PartAsync(c.Bytes, c.Ext, c.Mime, c.Start, c.End - c.Start, partPrompt, language, ct)); }
             catch (SpeechToTextException ex)
             {
-                throw new SpeechToTextException(ex.Status, $"Part {i + 1} of {chunks.Count} could not be transcribed." + (ex.Status == 504 ? " " + ex.Message : ""));
+                throw new SpeechToTextException(ex.Status, $"Part {i + 1} of {chunks.Count} could not be transcribed." + (ex.Status is 503 or 504 ? " " + ex.Message : ""));
             }
         }
         return all;
@@ -330,6 +344,9 @@ public sealed class FfmpegAudioChunker : IAudioChunker
         return cuts;
     }
 
+    private readonly ILogger? _log;
+    public FfmpegAudioChunker(string? ffmpeg, ILogger? log) : this(ffmpeg) { _log = log; }
+
     private async Task RunAsync(IEnumerable<string> args, string dir, Func<Stream, Task>? readStdout, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(_ffmpeg) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, WorkingDirectory = dir };
@@ -348,8 +365,10 @@ public sealed class FfmpegAudioChunker : IAudioChunker
             await p.WaitForExitAsync(ct);
             if (p.ExitCode != 0)
             {
+                // ffmpeg's own output (temporary paths) goes to the server log only
                 var msg = await err;
-                throw new SpeechToTextException(0, "The recording's audio could not be split for transcription." + (msg.Length > 0 ? " " + (msg.Length > 200 ? msg[..200] : msg).Trim() : ""));
+                _log?.LogWarning("ffmpeg exited with {Code}: {Error}", p.ExitCode, msg.Length > 500 ? msg[..500] : msg);
+                throw new SpeechToTextException(0, "The recording's audio could not be split for transcription.");
             }
         }
     }

@@ -1,9 +1,15 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using ValuePulse.Backend.API.Controllers;
+using ValuePulse.Backend.API.Services.Auth;
 using ValuePulse.Backend.API.Services.Collab;
+using ValuePulse.Backend.Repository;
 using Xunit;
 
 namespace ValuePulse.Backend.IntegrationTests.Tests.Services;
@@ -367,6 +373,86 @@ public class SpeechToTextTests
         Assert.Contains("Part 1 of 3", ex.Message);
         Assert.Contains("did not answer within 1 s", ex.Message);
         Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public void Spoken_questions_keep_their_90_second_limit_by_default_and_recordings_keep_600()
+    {
+        var stt = new SpeechToText(Config(), NullLogger.Instance, null, null);
+        Assert.Equal(90, stt.QuestionTimeoutSeconds);
+        Assert.Equal(600, stt.TimeoutSeconds);
+        var set = new SpeechToText(Config(("Transcription:QuestionTimeoutSeconds", "20"), ("Transcription:TimeoutSeconds", "900")), NullLogger.Instance, null, null);
+        Assert.Equal((20, 900), (set.QuestionTimeoutSeconds, set.TimeoutSeconds));
+    }
+
+    [Fact]
+    public async Task A_spoken_question_uses_the_question_limit_not_the_recording_limit()
+    {
+        var handler = new Silent();
+        var cfg = Config(("Transcription:BaseUrl", "http://stt.local/v1"), ("Transcription:QuestionTimeoutSeconds", "1"), ("Transcription:TimeoutSeconds", "600"));
+        var stt = new SpeechToText(cfg, NullLogger.Instance, handler, new FakeChunker(1));
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<SpeechToTextException>(() => stt.SendAsync(Webm(3000), "question.webm", "audio/webm", Array.Empty<KeyValuePair<string, string>>(), default, question: true));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.Equal(504, ex.Status);
+        Assert.Contains("within 1 s (Transcription:QuestionTimeoutSeconds)", ex.Message);
+    }
+
+    private sealed class Me : ICurrentUserContext
+    {
+        public long CompanyId => 4100;
+        public long UserId => 4101;
+        public long RoleId => 0;
+    }
+
+    [Fact]
+    public async Task The_voice_question_endpoint_gives_up_after_the_question_limit()
+    {
+        var cfg = Config(("Transcription:BaseUrl", "http://stt.local/v1"), ("Transcription:QuestionTimeoutSeconds", "1"));
+        var stt = new SpeechToText(cfg, NullLogger.Instance, new Silent(), new FakeChunker(1));
+        using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var controller = new AiAudioController(cfg, db, new Me(), NullLogger<AiAudioController>.Instance, null, stt);
+        var bytes = Webm(3000);
+        var clip = new FormFile(new MemoryStream(bytes), 0, bytes.Length, "audio", "q.webm") { Headers = new HeaderDictionary(), ContentType = "audio/webm" };
+        var sw = Stopwatch.StartNew();
+        var result = Assert.IsType<ObjectResult>(await controller.Transcribe(clip, null, default));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.Equal(502, result.StatusCode);
+    }
+
+    /// <summary>Throws like a server that refuses the connection, on one request.</summary>
+    private sealed class Refuses : HttpMessageHandler
+    {
+        private readonly int _on;
+        public int Calls;
+        public Refuses(int on) { _on = on; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref Calls) == _on) throw new HttpRequestException("Connection refused (stt.internal.example:8000)");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Verbose((0, 2, "Ok.")), Encoding.UTF8, "application/json") });
+        }
+    }
+
+    [Fact]
+    public async Task A_server_that_cannot_be_reached_names_the_part_but_not_the_server_address()
+    {
+        var handler = new Refuses(2);
+        var stt = new SpeechToText(Config(("Transcription:BaseUrl", "http://stt.internal.example:8000/v1"), ("Transcription:MaxRequestBytes", "4000")), NullLogger.Instance, handler, new FakeChunker(4));
+        var ex = await Assert.ThrowsAsync<SpeechToTextException>(() => stt.TranscribeRecordingAsync(Webm(10_000), "p", null, 2400, default));
+        Assert.Equal("Part 2 of 4 could not be transcribed. " + SpeechToText.Unreachable, ex.Message);
+        Assert.DoesNotContain("stt.internal", ex.Message);
+        Assert.Equal(2, handler.Calls); // stops at the failed part
+    }
+
+    [Fact]
+    public async Task Audio_ffmpeg_cannot_read_fails_without_ffmpeg_output_or_temporary_paths()
+    {
+        var junk = new byte[50_000];
+        new Random(7).NextBytes(junk);
+        var ex = await Assert.ThrowsAsync<SpeechToTextException>(() => new FfmpegAudioChunker().SplitAsync(junk, "webm", 600, default));
+        Assert.DoesNotContain("vp-stt-", ex.Message);
+        Assert.DoesNotContain(Path.GetTempPath().TrimEnd('/'), ex.Message);
+        Assert.True(ex.Message is "The recording's audio could not be split for transcription." or "Long recordings need ffmpeg on the server to be split for transcription.", ex.Message);
     }
 
     [Fact]
