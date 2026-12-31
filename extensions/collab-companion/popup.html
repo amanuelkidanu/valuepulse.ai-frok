@@ -28,8 +28,8 @@
 <body>
 <header><img src="icons/icon32.png" alt=""> CollabIQ Companion</header>
 <main id="setup" hidden>
-  <p class="mute">Connect to ValuePulse once. In CollabIQ › Recordings, click <b>Connect Companion</b> and paste the key here.</p>
-  <label>ValuePulse address <input id="server" type="text" placeholder="http://localhost:5276"></label>
+  <p class="mute">Connect once. In CollabIQ › Recordings, click <b>Companion</b>, create a key and paste it here with the address shown there. For your company's own address, Chrome asks you to allow access to that site.</p>
+  <label>CollabIQ address <input id="server" type="text" placeholder="https://collab.example.com/api"></label>
   <label>Companion key <input id="key" type="password" placeholder="cq_…"></label>
   <button class="primary" id="save">Connect</button>
   <p class="mute" id="setupMsg"></p>
@@ -52,6 +52,6 @@
   <b>Uploading…</b>
   <p class="mute">You can close this. CollabIQ will transcribe the recording and write notes.</p>
 </main>
-<script src="popup.js"></script>
+<script type="module" src="popup.js"></script>
 </body>
 </html>
