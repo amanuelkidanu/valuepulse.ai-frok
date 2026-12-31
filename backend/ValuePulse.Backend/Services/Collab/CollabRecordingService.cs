@@ -303,7 +303,7 @@ public sealed partial class CollabRecordingService
         catch (SpeechToTextException ex)
         {
             _log.LogWarning("CollabIQ transcription of {Id} failed: {Message}", r.Id, ex.Message);
-            throw new CollabException(502, ex.Status > 0 ? "The speech-to-text service couldn't transcribe this recording." + (ex.Message.StartsWith("Part ") ? " " + ex.Message : "") : ex.Message);
+            throw new CollabException(502, ex.Status > 0 ? "The speech-to-text service couldn't transcribe this recording." + (ex.Message.StartsWith("Part ") || ex.Status == 504 ? " " + ex.Message : "") : ex.Message);
         }
     }
 

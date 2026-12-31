@@ -290,6 +290,93 @@ public class SpeechToTextTests
         Assert.Empty(FfmpegAudioChunker.ChooseCuts(Enumerable.Repeat(5.0, 60_000).ToArray(), 0.01, 600, 30, 0.4));
     }
 
+    [Fact]
+    public async Task Own_server_gets_an_hour_long_recording_in_parts_even_when_it_is_under_the_size_limit()
+    {
+        var stub = new Stub((i, _) => (HttpStatusCode.OK, Verbose((1, 5, $"Part {i}."))));
+        var chunker = new FakeChunker(6);
+        // a 60-minute Companion recording is about 15 MB: under the 25 MB request limit
+        var stt = new SpeechToText(Config(("Transcription:BaseUrl", "http://stt.local/v1")), NullLogger.Instance, stub, chunker);
+
+        Assert.True(stt.ShouldSplit(15_000_000, 3600));
+        var segs = await stt.TranscribeRecordingAsync(Webm(15_000), "p", null, 3600, default);
+
+        Assert.Equal(1, chunker.Calls);
+        Assert.Equal(6, stub.Calls.Count);
+        Assert.Equal(6, segs.Count);
+    }
+
+    [Fact]
+    public async Task Own_server_short_recordings_stay_one_request_and_unknown_length_is_split_unless_small()
+    {
+        var stt = new SpeechToText(Config(("Transcription:BaseUrl", "http://stt.local/v1")), NullLogger.Instance, null, null);
+        Assert.False(stt.ShouldSplit(5_000_000, 300));          // 5 minutes: one request
+        Assert.False(stt.ShouldSplit(5_000_000, 600));          // exactly the part length
+        Assert.True(stt.ShouldSplit(500_000, 601));
+        Assert.True(stt.ShouldSplit(SpeechToText.SmallAudioBytes + 1, 0)); // length unknown: split (one part if short)
+        Assert.False(stt.ShouldSplit(SpeechToText.SmallAudioBytes, 0));
+
+        var stub = new Stub((_, _) => (HttpStatusCode.OK, Verbose((0, 2, "Short."))));
+        var chunker = new FakeChunker(3);
+        await new SpeechToText(Config(("Transcription:BaseUrl", "http://stt.local/v1")), NullLogger.Instance, stub, chunker)
+            .TranscribeRecordingAsync(Webm(5000), "p", null, 120, default);
+        Assert.Equal(0, chunker.Calls);
+        Assert.Single(stub.Calls);
+    }
+
+    [Fact]
+    public async Task Openai_still_gets_an_hour_long_recording_under_the_size_limit_in_one_request()
+    {
+        var stub = new Stub((_, _) => (HttpStatusCode.OK, Verbose((0, 2, "Whole hour."))));
+        var chunker = new FakeChunker(6);
+        var stt = new SpeechToText(Config(("OpenAI:ApiKey", "sk-test-not-real")), NullLogger.Instance, stub, chunker);
+
+        Assert.False(stt.ShouldSplit(15_000_000, 3600));
+        Assert.False(stt.ShouldSplit(15_000_000, 0));
+        Assert.True(stt.ShouldSplit(26L * 1024 * 1024, 3600));
+        await stt.TranscribeRecordingAsync(Webm(15_000), "p", null, 3600, default);
+        Assert.Equal(0, chunker.Calls);
+        Assert.Single(stub.Calls);
+        Assert.Equal(600, stt.TimeoutSeconds); // the same 10-minute limit as before
+    }
+
+    /// <summary>Waits until cancelled, like a server that never answers.</summary>
+    private sealed class Silent : HttpMessageHandler
+    {
+        public int Calls;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task A_request_that_takes_longer_than_the_timeout_fails_with_a_clear_message_naming_the_part()
+    {
+        var handler = new Silent();
+        var cfg = Config(("Transcription:BaseUrl", "http://stt.local/v1"), ("Transcription:TimeoutSeconds", "1"));
+        var stt = new SpeechToText(cfg, NullLogger.Instance, handler, new FakeChunker(3));
+        Assert.Equal(1, stt.TimeoutSeconds);
+
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<SpeechToTextException>(() => stt.TranscribeRecordingAsync(Webm(10_000), "p", null, 1800, default));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.Equal(504, ex.Status);
+        Assert.Contains("Part 1 of 3", ex.Message);
+        Assert.Contains("did not answer within 1 s", ex.Message);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Cancelling_the_job_is_not_reported_as_a_timeout()
+    {
+        var stt = new SpeechToText(Config(("Transcription:BaseUrl", "http://stt.local/v1")), NullLogger.Instance, new Silent(), new FakeChunker(1));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stt.TranscribeRecordingAsync(Webm(5000), "p", null, 60, cts.Token));
+    }
+
     /// <summary>The real splitter on a generated 3½-minute tone with three short pauses (at 45 s, 100 s and 150 s) and
     /// a continuous stretch across the 60-second mark: each cut lands in a pause, no part is longer than 60 s, and the
     /// parts cover the audio end to end. Needs ffmpeg (installed in the API image); passes without checking when it

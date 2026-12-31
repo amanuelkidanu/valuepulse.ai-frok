@@ -148,7 +148,10 @@ Spoken questions use `Transcription__QuestionModel` (default `gpt-4o-mini-transc
 (`Transcription__MaxRequestBytes`, default 25 MB, about 1¾ hours) is split with ffmpeg into parts of at most 10 minutes
 (`Transcription__ChunkSeconds`), each cut at a pause so speech is not cut in two, that are transcribed one by one and
 joined with their times; the API image includes
-ffmpeg, a bare-metal install needs it on the `PATH`. Summaries are written by the model chosen for meeting notes, which is
+ffmpeg, a bare-metal install needs it on the `PATH`. With a transcription server you run, recordings longer than one
+part are always sent in parts, even under 25 MB (an hour from the Companion is about 15 MB), so a slower server is never
+asked for an hour in one request. Each request may take up to `Transcription__TimeoutSeconds` (default 600); a request
+that takes longer fails the transcript with that setting named. Summaries are written by the model chosen for meeting notes, which is
 a separate setting (see [AI models](../README.md#ai-models)).
 
 ### Maintainers: a copy of local development data (`DATA=snapshot`)
