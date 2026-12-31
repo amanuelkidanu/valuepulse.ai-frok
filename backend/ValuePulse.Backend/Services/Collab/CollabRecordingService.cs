@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,24 +16,24 @@ public sealed record CollabSegment(double Start, double End, string Text);
 /// <summary>
 /// CollabIQ recordings: the Companion (browser extension) or the CollabIQ page uploads a meeting's video plus a small
 /// audio track. The video is saved as a WorkIQ file in "CollabIQ Recordings" on the company's storage; the audio is
-/// transcribed (OpenAI speech-to-text, with timestamps); Claude writes the notes, saved as a WorkIQ document next to the
+/// transcribed (the configured speech-to-text server, OpenAI by default, with timestamps); Claude writes the notes, saved as a WorkIQ document next to the
 /// video; and, when the recording belongs to a CollabIQ meeting, the meeting's chat thread gets the links.
 /// </summary>
 public sealed partial class CollabRecordingService
 {
     public const long MaxVideoBytes = 2L * 1024 * 1024 * 1024;
-    private const long MaxTranscribeBytes = 25L * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
 
     private readonly AppDbContext _db;
     private readonly WorkIqService _files;
     private readonly IServiceScopeFactory _scopes;
     private readonly IConfiguration _cfg;
     private readonly ILogger<CollabRecordingService> _log;
+    private readonly SpeechToText _stt;
 
-    public CollabRecordingService(AppDbContext db, WorkIqService files, IServiceScopeFactory scopes, IConfiguration cfg, ILogger<CollabRecordingService> log)
-    { _db = db; _files = files; _scopes = scopes; _cfg = cfg; _log = log; }
+    public CollabRecordingService(AppDbContext db, WorkIqService files, IServiceScopeFactory scopes, IConfiguration cfg, ILogger<CollabRecordingService> log,
+        SpeechToText? stt = null)
+    { _db = db; _files = files; _scopes = scopes; _cfg = cfg; _log = log; _stt = stt ?? new SpeechToText(cfg, log, null, null); }
 
     // ---- Companion keys ----
 
@@ -252,8 +251,7 @@ public sealed partial class CollabRecordingService
 
     private async Task<List<CollabSegment>> TranscribeAsync(CollabRecordingDb r, CancellationToken ct)
     {
-        var key = _cfg["OpenAI:ApiKey"] ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY") ?? _cfg["OpenAi:Key"];
-        if (string.IsNullOrWhiteSpace(key)) throw new CollabException(503, "Transcripts need a speech-to-text key (OpenAI) on the server.");
+        if (!_stt.IsReady) throw new CollabException(503, "Transcripts need a speech-to-text key (OpenAI) on the server, or a transcription server set in Transcription:BaseUrl.");
         var fileId = r.AudioFileId ?? r.VideoFileId ?? throw new CollabException(400, "Nothing to transcribe.");
         // runs in the background with nobody signed in: an agent's own recording counts against its budget
         using (var budget = _scopes.CreateScope())
@@ -262,65 +260,14 @@ public sealed partial class CollabRecordingService
         var (content, _, _) = await _files.ReadAsync(r.CompanyId, r.UserId, fileId, ct);
         using var buffer = new MemoryStream();
         await using (content) await content.CopyToAsync(buffer, ct);
-        if (buffer.Length > MaxTranscribeBytes)
-            throw new CollabException(413, "This recording's audio is over 25 MB (about 1¾ hours); long recordings aren't transcribed yet.");
         if (buffer.Length < 2000) return new();
-        buffer.Position = 0;
-
-        using var form = new MultipartFormDataContent();
-        var (ext, mime) = Sniff(buffer.GetBuffer());
-        var file = new StreamContent(buffer);
-        file.Headers.ContentType = new MediaTypeHeaderValue(mime);
-        form.Add(file, "file", "meeting." + ext);
-        // whisper-1 is the model that returns timestamped segments
-        form.Add(new StringContent(_cfg["Collab:TranscribeModel"] ?? "whisper-1"), "model");
-        form.Add(new StringContent("verbose_json"), "response_format");
-        form.Add(new StringContent("segment"), "timestamp_granularities[]");
-        form.Add(new StringContent($"A business meeting: {r.Title}."), "prompt");
-        if (r.Language is { Length: 2 } lang) form.Add(new StringContent(lang), "language");
-        using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/transcriptions") { Content = form };
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        using var res = await Http.SendAsync(req, ct);
-        var body = await res.Content.ReadAsStringAsync(ct);
-        if (!res.IsSuccessStatusCode)
+        // audio over one request's limit is split into parts and joined with their times (SpeechToText)
+        try { return await _stt.TranscribeRecordingAsync(buffer.ToArray(), $"A business meeting: {r.Title}.", r.Language, r.DurationSeconds, ct); }
+        catch (SpeechToTextException ex)
         {
-            _log.LogWarning("CollabIQ transcription failed: {Status} {Body}", (int)res.StatusCode, body.Length > 300 ? body[..300] : body);
-            throw new CollabException(502, "The speech-to-text service couldn't transcribe this recording.");
+            _log.LogWarning("CollabIQ transcription of {Id} failed: {Message}", r.Id, ex.Message);
+            throw new CollabException(502, ex.Status > 0 ? "The speech-to-text service couldn't transcribe this recording." + (ex.Message.StartsWith("Part ") ? " " + ex.Message : "") : ex.Message);
         }
-        using var doc = JsonDocument.Parse(body);
-        var list = new List<CollabSegment>();
-        if (doc.RootElement.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
-            foreach (var s in segs.EnumerateArray())
-            {
-                var text = s.GetProperty("text").GetString()?.Trim() ?? "";
-                // Whisper invents words on silence and noise ("Thanks for watching", other languages). Its own rule: a
-                // segment is silence when it's likely not speech AND the words are an unsure guess (no_speech_prob alone
-                // is high on clear synthetic or studio speech); very repetitive text is a looping hallucination
-                var noSpeech = s.TryGetProperty("no_speech_prob", out var ns) ? ns.GetDouble() : 0;
-                var logProb = s.TryGetProperty("avg_logprob", out var lp) ? lp.GetDouble() : 0;
-                var ratio = s.TryGetProperty("compression_ratio", out var cr) ? cr.GetDouble() : 1;
-                if ((noSpeech > 0.6 && logProb < -0.7) || logProb < -1.2 || ratio > 2.4)
-                {
-                    _log.LogInformation("CollabIQ transcript: dropped as likely not speech ({NoSpeech:0.00}/{LogProb:0.00}): {Text}", noSpeech, logProb, text.Length > 80 ? text[..80] : text);
-                    continue;
-                }
-                if (text.Length > 0) list.Add(new CollabSegment(Math.Round(s.GetProperty("start").GetDouble(), 1), Math.Round(s.GetProperty("end").GetDouble(), 1), text));
-            }
-        else if (doc.RootElement.TryGetProperty("text", out var t) && t.GetString() is { Length: > 0 } all)
-            list.Add(new CollabSegment(0, r.DurationSeconds, all.Trim()));
-        return list;
-    }
-
-    /// <summary>The audio's real format from its first bytes (uploads can be labelled wrongly).</summary>
-    private static (string Ext, string Mime) Sniff(byte[] b)
-    {
-        if (b.Length >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) return ("webm", "audio/webm");
-        if (b.Length >= 12 && b[4] == (byte)'f' && b[5] == (byte)'t' && b[6] == (byte)'y' && b[7] == (byte)'p') return ("m4a", "audio/mp4");
-        if (b.Length >= 4 && b[0] == (byte)'O' && b[1] == (byte)'g' && b[2] == (byte)'g' && b[3] == (byte)'S') return ("ogg", "audio/ogg");
-        if (b.Length >= 4 && b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F') return ("wav", "audio/wav");
-        if (b.Length >= 4 && b[0] == (byte)'f' && b[1] == (byte)'L' && b[2] == (byte)'a' && b[3] == (byte)'C') return ("flac", "audio/flac");
-        if (b.Length >= 3 && ((b[0] == (byte)'I' && b[1] == (byte)'D' && b[2] == (byte)'3') || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0))) return ("mp3", "audio/mpeg");
-        return ("webm", "audio/webm");
     }
 
     private sealed class Notes
