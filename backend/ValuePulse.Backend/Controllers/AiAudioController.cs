@@ -60,13 +60,13 @@ public class AiAudioController : ControllerBase
         try
         {
             var started = DateTime.UtcNow;
-            using var doc = await stt.SendAsync(bytes, $"question.{ext}", mime, fields, ct);
+            using var doc = await stt.SendAsync(bytes, $"question.{ext}", mime, fields, ct, question: true);
             var text = doc.RootElement.TryGetProperty("text", out var t) ? t.GetString()?.Trim() : null;
             return Ok(new { text = text ?? "", ms = (int)(DateTime.UtcNow - started).TotalMilliseconds });
         }
-        catch (SpeechToTextException)
+        catch (SpeechToTextException ex)
         {
-            return StatusCode(502, new { message = "The voice service could not transcribe this clip.", fallback = true });
+            return StatusCode(502, new { message = ex.Status == 503 ? "The voice service could not be reached." : "The voice service could not transcribe this clip.", fallback = true });
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
