@@ -32,6 +32,16 @@ CollabIQ, and needs to know exactly where meeting audio goes. Today:
    with ffmpeg to 16 kHz mono Opus and split into chunks of `Transcription:ChunkSeconds` (default 600 s). Each chunk is
    transcribed, and its segments are shifted by the chunk's start time and joined in order. A failed chunk fails the job
    (no silent gaps). ffmpeg is added to the API image.
+   - **Cuts at pauses**: a fixed 600 s cut lands mid-sentence, and the words either side of it were lost or garbled.
+     Each cut is now placed at the quietest 0.4 s in the 30 s before the chunk length (measured on the decoded audio),
+     so a chunk is never longer than `ChunkSeconds` and speech is not cut in two. Audio with no pause in that window is
+     cut at the chunk length, as before.
+   - **Long recordings on your own server**: a 60-minute Companion recording is about 15 MB, under the 25 MB limit, so
+     it was sent as one request; a slower self-hosted server could not answer within the 10-minute request limit. With
+     a non-OpenAI `Transcription:BaseUrl`, audio longer than `ChunkSeconds` (or, length unknown, over 1 MB) is also
+     split. The request limit is now a setting, `Transcription:TimeoutSeconds` (default 600, as before); a request that
+     runs over fails with a message naming the part and the setting. With OpenAI nothing changes: audio is split only
+     when it is over the size limit.
 4. **Companion on your own domain**: the extension source moves into the repository at `extensions/collab-companion/`.
    It keeps `localhost` and `*.valuepulse.ai` as built-in hosts and declares optional host access; when you connect to
    another address, Chrome asks once for access to that one site. The zip in `frontend/public/downloads/` is rebuilt
@@ -62,6 +72,10 @@ CollabIQ, and needs to know exactly where meeting audio goes. Today:
 - With `Transcription:BaseUrl` set to another server and no key, requests go there without an `Authorization` header.
 - Audio over the request limit is transcribed in chunks; every chunk is sent once; segment times are offset by each
   chunk's start; a failing chunk fails the recording with a clear message.
+- Cuts fall in pauses: a sentence that runs across the chunk length comes back whole and exactly once; no chunk is
+  longer than `ChunkSeconds`.
+- With a self-hosted server, an hour-long recording under 25 MB is sent in parts, not as one request; with OpenAI it is
+  still one request. A request that takes longer than `Transcription:TimeoutSeconds` fails with that setting named.
 - The Companion connects to any https (or http) origin the user enters after the user allows that site; `localhost`
   and `*.valuepulse.ai` work without a prompt. The zip is rebuilt from source in the repository.
 - No recording can start in the Companion, the page recorder, meeting notes or huddle notes until the notice box is
@@ -80,7 +94,9 @@ Packaging a local speech-to-text server or model with the install; speaker label
 consent collection or legal advice; per-country notice rules; any change to how notes are written.
 
 ## Risk
-- Chunk boundaries may cut a word in two (no overlap between chunks); a word may be lost or garbled at each boundary.
+- Chunk cuts look for a pause in the 30 s before the chunk length; in audio with no pause there (music, constant
+  crosstalk) a cut can still fall inside a word.
+- The pause search decodes the audio once more with ffmpeg (seconds for an hour of audio).
 - Chunking needs ffmpeg on the API host (added to the image; a bare-metal install must install it). Without it, audio
   over the limit fails with a message saying ffmpeg is needed.
 - The notice is a statement by the person recording; CollabIQ cannot verify participants were told.
