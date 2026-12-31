@@ -256,6 +256,9 @@ export namespace Collab {
         hasCamera?: boolean;
         visibility?: "private" | "company";
         viewCount?: number;
+        /** the recording notice the person confirmed before recording (server time); absent on older recordings */
+        noticeConfirmedAt?: string | null;
+        noticeConfirmedBy?: number | null;
     };
     export type RecordingRow = { recording: Recording; owner?: string | null; comments: number; mine: boolean };
     export type Chapter = { start: number; title: string };
@@ -288,6 +291,8 @@ export namespace Collab {
         viewers: Array<{ name: string; at: string; watched: number }>;
         trims?: TrimState;
         summaryPending?: boolean;
+        /** who confirmed the recording notice (the person who recorded) */
+        noticeBy?: string | null;
     };
     export type TrimState = { trims: Array<{ id: number; start: number; end: number }>; canTrim: boolean };
     export type RecordingSearch = {
@@ -566,6 +571,9 @@ export const collabApi = {
             "/collab/companion/keys",
         ),
     newKey: () => q<{ key: string }>("POST", "/collab/companion/keys"),
+    /** the person confirmed the recording notice: the server keeps who and when, the id goes with the upload */
+    confirmNotice: () =>
+        q<{ noticeId: string; confirmedAt: string; statement: string }>("POST", "/collab/recordings/notice", { background: true }),
     revokeKey: (id: number) => q<{ ok: boolean }>("DELETE", `/collab/companion/keys/${id}`),
     upload: async (form: FormData) => {
         const res = await fetch(root() + "/collab/recordings", { method: "POST", body: form, credentials: "include" });

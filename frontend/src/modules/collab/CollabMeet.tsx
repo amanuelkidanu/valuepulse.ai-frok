@@ -5,6 +5,7 @@ import { $V } from "@core/values";
 import type { Collab } from "./collab";
 import { clock, collabApi, copyText, duration } from "./collab";
 import { recordHere, recorder, recorderElapsed } from "./CollabRecordings";
+import { askNotice } from "./recordingNotice";
 import { agentVoice, linesToSpeak } from "./agentVoice";
 
 const tx = (s: string) => s;
@@ -197,10 +198,25 @@ export const CollabMeet: m.ClosureComponent = () => {
         });
     const announce = (on: boolean) =>
         api?.executeCommand("sendChatMessage", on ? `📝 ${s.name || $L.l3625} ${$L.l3626}` : `📝 ${$L.l3627}`);
+    /** the confirmed recording notice for the notes being taken now (sent with the upload) */
+    let noticeId = "";
     const startNotes = async () => {
         if (s.notesState != "off") return;
         s.notesState = "starting";
         m.redraw();
+        // nothing is recorded until the person confirms the recording notice
+        const notice = await askNotice("Start notes");
+        try {
+            noticeId = notice ? await notice.id : "";
+        } catch {
+            noticeId = "";
+            $U.toast.open({ type: "error", message: "The recording notice couldn't be saved, so notes didn't start. Try again." });
+        }
+        if (!noticeId) {
+            s.notesState = "off";
+            s.notesOn = false;
+            return m.redraw();
+        }
         if (s.mt?.found !== false && s.mt?.isOrganizer && s.mt.id)
             collabApi
                 .notesSettings(s.mt.id, {
@@ -226,6 +242,7 @@ export const CollabMeet: m.ClosureComponent = () => {
                         notesTo: s.notesTo,
                         language: s.language,
                     },
+                    notice: { id: Promise.resolve(noticeId) },
                 },
                 () => {},
             );
@@ -256,6 +273,7 @@ export const CollabMeet: m.ClosureComponent = () => {
                 form.append("durationSeconds", String(Math.round((Date.now() - notesSince) / 1000)));
                 form.append("audio", blob, "meeting.webm");
                 if (s.mt?.id && s.mt.found !== false) form.append("meetingId", s.mt.id);
+                form.append("noticeId", noticeId);
                 form.append("notesTo", s.notesTo);
                 form.append("language", s.language || "auto");
                 try {

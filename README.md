@@ -24,8 +24,10 @@ problems with relying on hosted AI suites:
   or files (see [AI models](#ai-models)). Hosted models from Anthropic, OpenAI, Google and others work, and so do
   open-weight models such as GLM, Llama, Qwen, Mistral or gpt-oss that you run yourself.
 - **Data leaves your network.** With a hosted model, each prompt is processed by that provider while the history stays
-  with you. With an open-weight model on your own hardware, prompts, answers, files and data never leave your network,
-  including on an air-gapped setup.
+  with you. With an open-weight model on your own hardware, the model processes prompts and answers there. Meetings
+  are different today: the audio of CollabIQ meeting notes and recordings is sent to OpenAI's speech-to-text service for
+  transcription, unless you configure a compatible transcription server that you run yourself (see
+  [Speech-to-text](deploy/README.md#speech-to-text)).
 - **Storage is capped and priced per seat.** Object storage costs a few cents per gigabyte per month, and you can add
   capacity as you need it.
 - **Every tool has its own permissions and search.** Here, chats, files, dashboards and data share one access model and
@@ -473,4 +475,5 @@ flowchart LR
 - **Files** created in WorkIQ, PulseIQ Work mode and CollabIQ recordings are written to your own object storage.
 - **Every request** passes the same access rules (roles, teams, grants, product General access) and is written to the
   audit log; sign-in uses cookie sessions with two-step verification.
-- **AI calls** go to the model you choose per feature; with a self-hosted model nothing leaves your network.
+- **AI calls** go to the model you choose per feature. Meeting and recording audio goes to the speech-to-text service
+  you configure (OpenAI by default).

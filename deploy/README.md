@@ -131,6 +131,30 @@ UDP 10000 (video); SSH only from the computer that created the VM.
 **CollabIQ mail.** Addresses are `firstname.lastname@collabiq.<domain>`, one mail domain per environment with its own MX
 record. Sending to outside addresses is not enabled (it needs SPF/DKIM and a relay; clouds block outgoing port 25).
 
+### Speech-to-text
+
+CollabIQ meeting notes, recordings and spoken PulseIQ questions are transcribed by a speech-to-text service. By default
+that is OpenAI's API (`OPENAI_API_KEY`), so **meeting audio leaves your network**. To keep it on your own servers, run a
+transcription server that implements OpenAI's `POST /v1/audio/transcriptions` API (for recordings it must support
+`response_format=verbose_json` with segment timestamps) and set:
+
+| Variable | |
+| --- | --- |
+| `TRANSCRIPTION_BASE_URL` | the server's API root, e.g. `http://stt.internal:8000/v1` (empty = `https://api.openai.com/v1`) |
+| `TRANSCRIPTION_MODEL` | the model name the server expects for recordings (empty = `whisper-1`) |
+| `TRANSCRIPTION_API_KEY` | optional bearer key for that server (with the default OpenAI address, `OPENAI_API_KEY` is used) |
+
+Spoken questions use `Transcription__QuestionModel` (default `gpt-4o-mini-transcribe`). Audio larger than one request
+(`Transcription__MaxRequestBytes`, default 25 MB, about 1¾ hours) is split with ffmpeg into parts of at most 10 minutes
+(`Transcription__ChunkSeconds`), each cut at a pause so speech is not cut in two, that are transcribed one by one and
+joined with their times; the API image includes
+ffmpeg, a bare-metal install needs it on the `PATH`. With a transcription server you run, recordings longer than one
+part are always sent in parts, even under 25 MB (an hour from the Companion is about 15 MB), so a slower server is never
+asked for an hour in one request. Each request may take up to `Transcription__TimeoutSeconds` (default 600); a request
+that takes longer fails the transcript with that setting named. A spoken question may take up to
+`Transcription__QuestionTimeoutSeconds` (default 90). Summaries are written by the model chosen for meeting notes, which is
+a separate setting (see [AI models](../README.md#ai-models)).
+
 ### Maintainers: a copy of local development data (`DATA=snapshot`)
 
 The project's own test environments run with a copy of a development workspace's data instead of empty databases. With

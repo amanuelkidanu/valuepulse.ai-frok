@@ -177,6 +177,31 @@ public class CollabRecordingDb
     [MaxLength(16)] public string? NotesTo { get; set; }
     /// <summary>Meeting language for the transcript and notes (ISO 639-1, e.g. "en"); empty = detect</summary>
     [MaxLength(16)] public string? Language { get; set; }
+    /// <summary>The recording notice the person confirmed before recording (server time; null for older recordings).
+    /// It is the recorder's statement that they may record and told participants, not participants' consent.</summary>
+    public DateTime? NoticeConfirmedAt { get; set; }
+    public long? NoticeConfirmedBy { get; set; }
+}
+
+/// <summary>
+/// A recording notice confirmation: before any recording starts, the person confirms "I host this meeting or have the
+/// host's permission, and I have told participants it is being recorded and transcribed." Kept as a log (who, when,
+/// from where), and attached once to the recording it was made for.
+/// </summary>
+public class CollabRecordingNoticeDb
+{
+    public Guid Id { get; set; }
+    public long CompanyId { get; set; }
+    public long UserId { get; set; }
+    /// <summary>Server time of the confirmation</summary>
+    public DateTime ConfirmedAt { get; set; } = DateTime.UtcNow;
+    /// <summary>companion (browser extension) or browser (CollabIQ page)</summary>
+    [MaxLength(16)] public string Source { get; set; } = "browser";
+    /// <summary>Which wording was confirmed (the text can change; old confirmations keep theirs)</summary>
+    [MaxLength(16)] public string Wording { get; set; } = "v1";
+    /// <summary>The recording it was used for; null until uploaded (a confirmation is used once; a concurrency token, so
+    /// two uploads cannot both take it)</summary>
+    public Guid? RecordingId { get; set; }
 }
 
 /// <summary>A comment or emoji reaction at a moment of a recording.</summary>

@@ -345,7 +345,11 @@ public class CollabController : ControllerBase
         Run(() => _rec.UploadAsync(C, U, f.Title, f.StartedAt, f.DurationSeconds, "browser", f.Source,
             // meeting notes from the call are audio only: the audio is the recording
             f.Video ?? f.Audio ?? throw new CollabException(400, "The recording is empty."), f.Video == null ? null : f.Audio,
-            f.MeetingId, ct, f.Thumb, f.Camera, f.NotesTo, f.Language));
+            f.MeetingId, ct, f.Thumb, f.Camera, f.NotesTo, f.Language, f.NoticeId));
+
+    /// <summary>The person confirms the recording notice before recording starts; the server keeps who and when.</summary>
+    [HttpPost("recordings/notice")]
+    public Task<ActionResult> ConfirmNotice(CancellationToken ct) => Run(() => _rec.ConfirmNoticeAsync(C, U, "browser", ct));
 
     [HttpGet("recordings/{id:guid}/camera")]
     public async Task<ActionResult> Camera(Guid id, CancellationToken ct)
@@ -410,6 +414,8 @@ public sealed class CollabUploadForm
     /// <summary>Meeting notes: who gets them (me, host, everyone) and the meeting's language</summary>
     public string? NotesTo { get; set; }
     public string? Language { get; set; }
+    /// <summary>The recording notice confirmed before recording (POST recordings/notice); required</summary>
+    public Guid? NoticeId { get; set; }
 }
 public sealed class CollabNotesSettings { public bool AutoNotes { get; set; } public string? NotesTo { get; set; } public string? Language { get; set; } public bool Future { get; set; } }
 public sealed class CollabCommentInput { public double At { get; set; } public string? Body { get; set; } public string? Emoji { get; set; } }
@@ -434,6 +440,14 @@ public class CollabCompanionController : ControllerBase
     public async Task<ActionResult> Hello(CancellationToken ct) =>
         await WhoAsync(ct) is { } who ? Ok(new { name = who.Name }) : Unauthorized(new { message = "That key isn't valid." });
 
+    /// <summary>The Companion's notice step: who confirmed (the key's person) and when (server time).</summary>
+    [HttpPost("notice")]
+    public async Task<ActionResult> Notice(CancellationToken ct)
+    {
+        if (await WhoAsync(ct) is not { } who) return Unauthorized(new { message = "That key isn't valid." });
+        return Ok(await _rec.ConfirmNoticeAsync(who.CompanyId, who.UserId, "companion", ct));
+    }
+
     [HttpPost("recordings")]
     [RequestSizeLimit(CollabRecordingService.MaxVideoBytes + 300L * 1024 * 1024)]
     [RequestFormLimits(MultipartBodyLengthLimit = CollabRecordingService.MaxVideoBytes + 300L * 1024 * 1024)]
@@ -443,7 +457,7 @@ public class CollabCompanionController : ControllerBase
         if (f.Video == null) return BadRequest(new { message = "No video was uploaded." });
         try
         {
-            var r = await _rec.UploadAsync(who.CompanyId, who.UserId, f.Title, f.StartedAt, f.DurationSeconds, "companion", f.Source, f.Video, f.Audio, f.MeetingId, ct, f.Thumb, f.Camera);
+            var r = await _rec.UploadAsync(who.CompanyId, who.UserId, f.Title, f.StartedAt, f.DurationSeconds, "companion", f.Source, f.Video, f.Audio, f.MeetingId, ct, f.Thumb, f.Camera, noticeId: f.NoticeId);
             return Ok(new { recording = r, appUrl = Request.Headers["X-Collab-App"].FirstOrDefault() });
         }
         catch (CollabException ex) { return StatusCode(ex.Status, new { message = ex.Message }); }

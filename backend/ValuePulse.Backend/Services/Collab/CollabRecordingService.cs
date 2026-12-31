@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,24 +16,24 @@ public sealed record CollabSegment(double Start, double End, string Text);
 /// <summary>
 /// CollabIQ recordings: the Companion (browser extension) or the CollabIQ page uploads a meeting's video plus a small
 /// audio track. The video is saved as a WorkIQ file in "CollabIQ Recordings" on the company's storage; the audio is
-/// transcribed (OpenAI speech-to-text, with timestamps); Claude writes the notes, saved as a WorkIQ document next to the
+/// transcribed (the configured speech-to-text server, OpenAI by default, with timestamps); Claude writes the notes, saved as a WorkIQ document next to the
 /// video; and, when the recording belongs to a CollabIQ meeting, the meeting's chat thread gets the links.
 /// </summary>
 public sealed partial class CollabRecordingService
 {
     public const long MaxVideoBytes = 2L * 1024 * 1024 * 1024;
-    private const long MaxTranscribeBytes = 25L * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
 
     private readonly AppDbContext _db;
     private readonly WorkIqService _files;
     private readonly IServiceScopeFactory _scopes;
     private readonly IConfiguration _cfg;
     private readonly ILogger<CollabRecordingService> _log;
+    private readonly SpeechToText _stt;
 
-    public CollabRecordingService(AppDbContext db, WorkIqService files, IServiceScopeFactory scopes, IConfiguration cfg, ILogger<CollabRecordingService> log)
-    { _db = db; _files = files; _scopes = scopes; _cfg = cfg; _log = log; }
+    public CollabRecordingService(AppDbContext db, WorkIqService files, IServiceScopeFactory scopes, IConfiguration cfg, ILogger<CollabRecordingService> log,
+        SpeechToText? stt = null)
+    { _db = db; _files = files; _scopes = scopes; _cfg = cfg; _log = log; _stt = stt ?? new SpeechToText(cfg, log, null, null); }
 
     // ---- Companion keys ----
 
@@ -81,15 +80,100 @@ public sealed partial class CollabRecordingService
 
     private static string Hash(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)));
 
+    // ---- recording notice ----
+
+    /// <summary>The wording the person confirms before recording. User-confirmed notice only: not participants' consent.</summary>
+    public const string NoticeStatement = "I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.";
+    public const string NoticeWording = "v1";
+    /// <summary>How long a confirmation can wait for its recording (a long meeting is recorded, then uploaded).</summary>
+    public static readonly TimeSpan NoticeValidFor = TimeSpan.FromHours(24);
+
+    /// <summary>Records who confirmed the recording notice and when (server time). The id goes with the upload.</summary>
+    public async Task<object> ConfirmNoticeAsync(long companyId, long userId, string source, CancellationToken ct)
+    {
+        var n = new CollabRecordingNoticeDb
+        {
+            Id = Guid.NewGuid(), CompanyId = companyId, UserId = userId, ConfirmedAt = DateTime.UtcNow,
+            Source = source == "companion" ? "companion" : "browser", Wording = NoticeWording,
+        };
+        _db.CollabRecordingNotices.Add(n);
+        await _db.SaveChangesAsync(ct);
+        return new { noticeId = n.Id, confirmedAt = Utc(n.ConfirmedAt), statement = NoticeStatement };
+    }
+
+    /// <summary>How much earlier than the confirmation a recording may say it started (clock differences and the
+    /// confirmation request still in flight when recording begins).</summary>
+    public static readonly TimeSpan NoticeStartSkew = TimeSpan.FromMinutes(5);
+
+    private const string NoticeAsk = "Confirm the recording notice before recording: you host the meeting or have the host's permission, and you told participants it is being recorded and transcribed.";
+    private const string NoticeUsed = "This recording notice was already used for another recording. " + NoticeAsk;
+
+    /// <summary>The person's own, recent, unused confirmation, made before the recording started, or a refusal: no
+    /// recording is stored without one.</summary>
+    private async Task<CollabRecordingNoticeDb> NoticeForUploadAsync(long companyId, long userId, Guid? noticeId, DateTime start, CancellationToken ct)
+    {
+        if (noticeId is not Guid nid) throw new CollabException(400, NoticeAsk);
+        var n = await _db.CollabRecordingNotices.FirstOrDefaultAsync(x => x.Id == nid, ct);
+        if (n == null || n.CompanyId != companyId || n.UserId != userId) throw new CollabException(400, NoticeAsk);
+        if (n.RecordingId != null) throw new CollabException(400, NoticeUsed);
+        if (Utc(n.ConfirmedAt) < DateTime.UtcNow - NoticeValidFor) throw new CollabException(400, "This recording notice has expired. " + NoticeAsk);
+        if (start < Utc(n.ConfirmedAt) - NoticeStartSkew) throw new CollabException(400, "This recording started before the recording notice was confirmed. " + NoticeAsk);
+        return n;
+    }
+
+    /// <summary>Takes the confirmation for this recording in its own save, before any file is stored. The notice's
+    /// RecordingId is a concurrency token, so of two uploads racing with one confirmation only one can take it.</summary>
+    private async Task ClaimNoticeAsync(CollabRecordingNoticeDb notice, Guid recordingId, CancellationToken ct)
+    {
+        notice.RecordingId = recordingId;
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.Entry(notice).State = EntityState.Detached;
+            throw new CollabException(400, NoticeUsed);
+        }
+    }
+
+    /// <summary>A failed upload gives the confirmation back, so the person can try again with it.</summary>
+    private async Task ReleaseNoticeAsync(CollabRecordingNoticeDb notice, Guid recordingId)
+    {
+        try
+        {
+            foreach (var e in _db.ChangeTracker.Entries().Where(e => e.State == EntityState.Added).ToList()) e.State = EntityState.Detached;
+            if (notice.RecordingId != recordingId) return;
+            notice.RecordingId = null;
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception ex) { _log.LogWarning(ex, "CollabIQ: recording notice {Id} could not be released after a failed upload", notice.Id); }
+    }
+
     // ---- upload ----
 
     public async Task<object> UploadAsync(long companyId, long userId, string? title, DateTime? startedAt, int duration, string source, string? sourceUrl,
         IFormFile video, IFormFile? audio, Guid? meetingId, CancellationToken ct, IFormFile? thumb = null, IFormFile? camera = null,
-        string? notesTo = null, string? language = null)
+        string? notesTo = null, string? language = null, Guid? noticeId = null)
     {
         if (video.Length == 0) throw new CollabException(400, "The recording is empty.");
         if (video.Length > MaxVideoBytes) throw new CollabException(413, "Recordings are limited to 2 GB.");
         var start = DateTime.SpecifyKind((startedAt ?? DateTime.UtcNow).ToUniversalTime(), DateTimeKind.Utc);
+        var notice = await NoticeForUploadAsync(companyId, userId, noticeId, start, ct);
+        var recordingId = Guid.NewGuid();
+        await ClaimNoticeAsync(notice, recordingId, ct);
+        try
+        {
+            return await StoreAsync(companyId, userId, title, start, duration, source, sourceUrl, video, audio, meetingId, ct, thumb, camera, notesTo, language, notice, recordingId);
+        }
+        catch
+        {
+            await ReleaseNoticeAsync(notice, recordingId);
+            throw;
+        }
+    }
+
+    private async Task<object> StoreAsync(long companyId, long userId, string? title, DateTime start, int duration, string source, string? sourceUrl,
+        IFormFile video, IFormFile? audio, Guid? meetingId, CancellationToken ct, IFormFile? thumb, IFormFile? camera,
+        string? notesTo, string? language, CollabRecordingNoticeDb notice, Guid recordingId)
+    {
         title = Clean(title);
         // a meeting captured by the Companion during one of the user's CollabIQ meetings belongs to it (a screen video
         // recorded in the page is the person's own, even if a meeting happens to be on)
@@ -132,11 +216,12 @@ public sealed partial class CollabRecordingService
         var r = new CollabRecordingDb
         {
             ThumbFileId = thumbId, CameraFileId = cameraId,
-            Id = Guid.NewGuid(), CompanyId = companyId, UserId = userId, MeetingId = meetingId, Title = title, Source = source,
+            Id = recordingId, CompanyId = companyId, UserId = userId, MeetingId = meetingId, Title = title, Source = source,
             SourceUrl = sourceUrl?.Length > 1000 ? sourceUrl[..1000] : sourceUrl, StartedAt = start, DurationSeconds = Math.Max(0, duration),
             VideoFileId = videoId, AudioFileId = audioId == Guid.Empty ? null : audioId, Status = "transcribing",
             NotesTo = notesTo is "host" or "everyone" ? notesTo : null,
             Language = string.IsNullOrWhiteSpace(language) || language == "auto" ? null : language.Trim().ToLowerInvariant()[..Math.Min(language.Trim().Length, 16)],
+            NoticeConfirmedAt = Utc(notice.ConfirmedAt), NoticeConfirmedBy = notice.UserId,
         };
         _db.CollabRecordings.Add(r);
         await _db.SaveChangesAsync(ct);
@@ -190,7 +275,8 @@ public sealed partial class CollabRecordingService
             if (!string.IsNullOrWhiteSpace(notes.Title) && r.MeetingId == null && (r.Title is "Recording" or "Instant meeting" || System.Text.RegularExpressions.Regex.IsMatch(r.Title, @"^(screen|window|web-contents)[:/]|localhost|^Entire screen", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
                 r.Title = notes.Title!.Trim().Trim('"');
             var folder = await CollabFolders.GetAsync(_db, _files, r.CompanyId, r.UserId, CollabFolders.Notes, ct);
-            var doc = NotesDoc(r, notes, segments);
+            var noticeBy = r.NoticeConfirmedBy is long nb ? await _db.Users.Where(u => u.Id == nb).Select(u => u.Name ?? u.Email).FirstOrDefaultAsync(ct) : null;
+            var doc = NotesDoc(r, notes, segments, noticeBy);
             // processed again: the new notes replace the old document (which goes to WorkIQ's trash)
             if (r.NotesFileId is Guid old && await _db.WorkIqFiles.FirstOrDefaultAsync(f => f.Id == old, ct) is { } oldFile) oldFile.TrashedAt = DateTime.UtcNow;
             using (var ms = new MemoryStream(WorkFiles.Docx(doc)))
@@ -252,8 +338,7 @@ public sealed partial class CollabRecordingService
 
     private async Task<List<CollabSegment>> TranscribeAsync(CollabRecordingDb r, CancellationToken ct)
     {
-        var key = _cfg["OpenAI:ApiKey"] ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY") ?? _cfg["OpenAi:Key"];
-        if (string.IsNullOrWhiteSpace(key)) throw new CollabException(503, "Transcripts need a speech-to-text key (OpenAI) on the server.");
+        if (!_stt.IsReady) throw new CollabException(503, "Transcripts need a speech-to-text key (OpenAI) on the server, or a transcription server set in Transcription:BaseUrl.");
         var fileId = r.AudioFileId ?? r.VideoFileId ?? throw new CollabException(400, "Nothing to transcribe.");
         // runs in the background with nobody signed in: an agent's own recording counts against its budget
         using (var budget = _scopes.CreateScope())
@@ -262,65 +347,14 @@ public sealed partial class CollabRecordingService
         var (content, _, _) = await _files.ReadAsync(r.CompanyId, r.UserId, fileId, ct);
         using var buffer = new MemoryStream();
         await using (content) await content.CopyToAsync(buffer, ct);
-        if (buffer.Length > MaxTranscribeBytes)
-            throw new CollabException(413, "This recording's audio is over 25 MB (about 1¾ hours); long recordings aren't transcribed yet.");
         if (buffer.Length < 2000) return new();
-        buffer.Position = 0;
-
-        using var form = new MultipartFormDataContent();
-        var (ext, mime) = Sniff(buffer.GetBuffer());
-        var file = new StreamContent(buffer);
-        file.Headers.ContentType = new MediaTypeHeaderValue(mime);
-        form.Add(file, "file", "meeting." + ext);
-        // whisper-1 is the model that returns timestamped segments
-        form.Add(new StringContent(_cfg["Collab:TranscribeModel"] ?? "whisper-1"), "model");
-        form.Add(new StringContent("verbose_json"), "response_format");
-        form.Add(new StringContent("segment"), "timestamp_granularities[]");
-        form.Add(new StringContent($"A business meeting: {r.Title}."), "prompt");
-        if (r.Language is { Length: 2 } lang) form.Add(new StringContent(lang), "language");
-        using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/transcriptions") { Content = form };
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        using var res = await Http.SendAsync(req, ct);
-        var body = await res.Content.ReadAsStringAsync(ct);
-        if (!res.IsSuccessStatusCode)
+        // audio over one request's limit is split into parts and joined with their times (SpeechToText)
+        try { return await _stt.TranscribeRecordingAsync(buffer.ToArray(), $"A business meeting: {r.Title}.", r.Language, r.DurationSeconds, ct); }
+        catch (SpeechToTextException ex)
         {
-            _log.LogWarning("CollabIQ transcription failed: {Status} {Body}", (int)res.StatusCode, body.Length > 300 ? body[..300] : body);
-            throw new CollabException(502, "The speech-to-text service couldn't transcribe this recording.");
+            _log.LogWarning("CollabIQ transcription of {Id} failed: {Message}", r.Id, ex.Message);
+            throw new CollabException(502, ex.Status > 0 ? "The speech-to-text service couldn't transcribe this recording." + (ex.Message.StartsWith("Part ") || ex.Status is 503 or 504 ? " " + ex.Message : "") : ex.Message);
         }
-        using var doc = JsonDocument.Parse(body);
-        var list = new List<CollabSegment>();
-        if (doc.RootElement.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
-            foreach (var s in segs.EnumerateArray())
-            {
-                var text = s.GetProperty("text").GetString()?.Trim() ?? "";
-                // Whisper invents words on silence and noise ("Thanks for watching", other languages). Its own rule: a
-                // segment is silence when it's likely not speech AND the words are an unsure guess (no_speech_prob alone
-                // is high on clear synthetic or studio speech); very repetitive text is a looping hallucination
-                var noSpeech = s.TryGetProperty("no_speech_prob", out var ns) ? ns.GetDouble() : 0;
-                var logProb = s.TryGetProperty("avg_logprob", out var lp) ? lp.GetDouble() : 0;
-                var ratio = s.TryGetProperty("compression_ratio", out var cr) ? cr.GetDouble() : 1;
-                if ((noSpeech > 0.6 && logProb < -0.7) || logProb < -1.2 || ratio > 2.4)
-                {
-                    _log.LogInformation("CollabIQ transcript: dropped as likely not speech ({NoSpeech:0.00}/{LogProb:0.00}): {Text}", noSpeech, logProb, text.Length > 80 ? text[..80] : text);
-                    continue;
-                }
-                if (text.Length > 0) list.Add(new CollabSegment(Math.Round(s.GetProperty("start").GetDouble(), 1), Math.Round(s.GetProperty("end").GetDouble(), 1), text));
-            }
-        else if (doc.RootElement.TryGetProperty("text", out var t) && t.GetString() is { Length: > 0 } all)
-            list.Add(new CollabSegment(0, r.DurationSeconds, all.Trim()));
-        return list;
-    }
-
-    /// <summary>The audio's real format from its first bytes (uploads can be labelled wrongly).</summary>
-    private static (string Ext, string Mime) Sniff(byte[] b)
-    {
-        if (b.Length >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) return ("webm", "audio/webm");
-        if (b.Length >= 12 && b[4] == (byte)'f' && b[5] == (byte)'t' && b[6] == (byte)'y' && b[7] == (byte)'p') return ("m4a", "audio/mp4");
-        if (b.Length >= 4 && b[0] == (byte)'O' && b[1] == (byte)'g' && b[2] == (byte)'g' && b[3] == (byte)'S') return ("ogg", "audio/ogg");
-        if (b.Length >= 4 && b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F') return ("wav", "audio/wav");
-        if (b.Length >= 4 && b[0] == (byte)'f' && b[1] == (byte)'L' && b[2] == (byte)'a' && b[3] == (byte)'C') return ("flac", "audio/flac");
-        if (b.Length >= 3 && ((b[0] == (byte)'I' && b[1] == (byte)'D' && b[2] == (byte)'3') || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0))) return ("mp3", "audio/mpeg");
-        return ("webm", "audio/webm");
     }
 
     private sealed class Notes
@@ -370,7 +404,11 @@ public sealed partial class CollabRecordingService
         catch { return new Notes { Summary = raw.Trim() }; }
     }
 
-    private static WorkDoc NotesDoc(CollabRecordingDb r, Notes n, List<CollabSegment> segments)
+    /// <summary>"Recording notice confirmed by NAME, 30 Dec 2026, 14:02 UTC", or null for recordings made before notices.</summary>
+    public static string? NoticeLine(CollabRecordingDb r, string? name) =>
+        r.NoticeConfirmedAt is DateTime at ? $"Recording notice confirmed by {(string.IsNullOrWhiteSpace(name) ? "the person who recorded" : name)}, {Utc(at):d MMM yyyy, HH:mm} UTC" : null;
+
+    private static WorkDoc NotesDoc(CollabRecordingDb r, Notes n, List<CollabSegment> segments, string? noticeBy = null)
     {
         string Bullets(IEnumerable<string> items, string empty) { var l = items.Where(x => !string.IsNullOrWhiteSpace(x)).ToList(); return l.Count == 0 ? empty : string.Join("\n", l.Select(x => "- " + x)); }
         var doc = new WorkDoc
@@ -389,6 +427,8 @@ public sealed partial class CollabRecordingService
         });
         if (n.Questions.Count > 0) doc.Sections.Add(new WorkSection { Heading = "Open questions", Markdown = Bullets(n.Questions, "") });
         doc.Sections.Add(new WorkSection { Heading = "Transcript", Markdown = string.Join("\n\n", segments.Select(s => $"**{Clock(s.Start)}** {s.Text}")) });
+        if (NoticeLine(r, noticeBy) is { } line)
+            doc.Sections.Add(new WorkSection { Heading = "Recording notice", Markdown = line + ". This is the recorder's own confirmation that they host the meeting or have the host's permission and told participants it was being recorded and transcribed." });
         return doc;
     }
 
@@ -433,6 +473,8 @@ public sealed partial class CollabRecordingService
         {
             recording = shown.Trimmed ? Dto(r, true, shown.Summary) : Dto(r), transcript, notes, owner, mine = r.UserId == userId, meeting, comments, viewers = await ViewersAsync(r, userId, ct),
             trims = await TrimStateAsync(r, userId, ct), summaryPending = shown.Pending,
+            noticeBy = r.NoticeConfirmedBy == null ? null : r.NoticeConfirmedBy == r.UserId ? owner
+                : await _db.Users.Where(u => u.Id == r.NoticeConfirmedBy).Select(u => u.Name ?? u.Email).FirstOrDefaultAsync(ct),
         };
     }
 
@@ -599,5 +641,6 @@ public sealed partial class CollabRecordingService
         id = r.Id, title = r.Title, source = r.Source, sourceUrl = r.SourceUrl, startedAt = Utc(r.StartedAt), durationSeconds = r.DurationSeconds,
         meetingId = r.MeetingId, videoFileId = r.VideoFileId, notesFileId = trimmed ? null : r.NotesFileId, summary = trimmed ? trimmedSummary : r.Summary, status = r.Status, error = r.Error,
         createdDate = Utc(r.CreatedDate), userId = r.UserId, hasThumb = r.ThumbFileId != null, hasCamera = r.CameraFileId != null, visibility = r.Visibility, viewCount = r.ViewCount,
+        noticeConfirmedAt = r.NoticeConfirmedAt == null ? (DateTime?)null : Utc(r.NoticeConfirmedAt.Value), noticeConfirmedBy = r.NoticeConfirmedBy,
     };
 }

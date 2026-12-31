@@ -2500,6 +2500,12 @@ namespace ValuePulse.Backend.API.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
+                    b.Property<DateTime?>("NoticeConfirmedAt")
+                        .HasColumnType("timestamp without time zone");
+
+                    b.Property<long?>("NoticeConfirmedBy")
+                        .HasColumnType("bigint");
+
                     b.Property<string>("Source")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -2550,6 +2556,45 @@ namespace ValuePulse.Backend.API.Migrations
                     b.HasIndex("CompanyId", "UserId", "StartedAt");
 
                     b.ToTable("CollabRecordings");
+                });
+
+            modelBuilder.Entity("ValuePulse.Backend.Models.DB.CollabRecordingNoticeDb", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("CompanyId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("ConfirmedAt")
+                        .HasColumnType("timestamp without time zone");
+
+                    b.Property<Guid?>("RecordingId")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Wording")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RecordingId")
+                        .IsUnique();
+
+                    b.HasIndex("CompanyId", "UserId", "ConfirmedAt");
+
+                    b.ToTable("CollabRecordingNotices");
                 });
 
             modelBuilder.Entity("ValuePulse.Backend.Models.DB.CollabRecordingTrimDb", b =>

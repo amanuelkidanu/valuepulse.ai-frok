@@ -772,6 +772,8 @@ namespace ValuePulse.Backend
             builder.Services.AddScoped<ValuePulse.Backend.API.Services.Vault.VaultService>();
             builder.Services.AddSingleton<ValuePulse.Backend.API.Services.Collab.CollabChatIndexer>();
             builder.Services.AddHostedService<ValuePulse.Backend.API.Services.Collab.CollabSnoozeWorker>();
+            builder.Services.AddSingleton(sp => new ValuePulse.Backend.API.Services.Collab.SpeechToText(
+                sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<ILogger<ValuePulse.Backend.API.Services.Collab.SpeechToText>>()));
             builder.Services.AddScoped<ValuePulse.Backend.API.Services.Collab.CollabRecordingService>();
             builder.Services.AddScoped<ValuePulse.Backend.API.Services.Data.SheetToTableService>();
             builder.Services.AddScoped<RepositoryQualityLoader>();
