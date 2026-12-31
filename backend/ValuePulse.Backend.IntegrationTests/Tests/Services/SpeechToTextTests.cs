@@ -202,10 +202,100 @@ public class SpeechToTextTests
         Assert.Equal((10.0, 12.0, "Real words."), (only.Start, only.End, only.Text));
     }
 
-    /// <summary>The real splitter on a generated 3½-minute tone: parts cover the whole audio with no gap. Needs ffmpeg
-    /// (installed in the API image); passes without checking when it isn't on this machine.</summary>
+    /// <summary>Parts are cut at quiet moments: a sentence that runs across the 10-minute mark comes back whole, exactly
+    /// once. The fake server answers each part with the words whose time falls inside it, the way a real one hears
+    /// only its part's audio (a sentence cut in two would come back as two fragments).</summary>
     [Fact]
-    public async Task Ffmpeg_splits_long_audio_into_parts_that_cover_it_end_to_end()
+    public async Task A_sentence_spanning_the_part_length_is_transcribed_whole_and_exactly_once()
+    {
+        // (start, end, text): speech with short pauses between sentences; one sentence runs from 596 s to 606 s
+        var sentences = new List<(double Start, double End, string Text)>();
+        for (var t = 0.0; t + 5.8 < 1500; t += 6.5) sentences.Add((t, t + 5.8, $"Filler sentence at {t:0.0}."));
+        sentences.RemoveAll(x => x.End > 590 && x.Start < 612);
+        sentences.Add((590.3, 595.6, "We reviewed the label printers."));
+        sentences.Add((596.0, 606.0, "The vendor quoted ten weeks for delivery of the label printers which is longer than we planned."));
+        sentences.Add((606.6, 611.8, "Dana will ask for a faster option."));
+        sentences = sentences.OrderBy(x => x.Start).ToList();
+
+        var chunker = new QuietCutChunker(sentences, 1500);
+        var stub = new Stub((i, seen) =>
+        {
+            var part = chunker.Parts[(int)(seen.FileBytes - 1000)];
+            var segs = new List<(double, double, string)>();
+            foreach (var x in sentences)
+            {
+                var words = x.Text.Split(' ');
+                var heard = words.Where((w, k) => { var at = x.Start + (x.End - x.Start) * (k + 0.5) / words.Length; return at >= part.Start && at < part.End; }).ToArray();
+                if (heard.Length > 0) segs.Add((Math.Max(x.Start, part.Start) - part.Start, Math.Min(x.End, part.End) - part.Start, string.Join(' ', heard)));
+            }
+            return (HttpStatusCode.OK, Verbose(segs.ToArray()));
+        });
+        var cfg = Config(("Transcription:BaseUrl", "http://stt.local/v1"), ("Transcription:MaxRequestBytes", "4000"), ("Transcription:ChunkSeconds", "600"));
+        var stt = new SpeechToText(cfg, NullLogger.Instance, stub, chunker);
+
+        var segs = await stt.TranscribeRecordingAsync(Webm(10_000), "p", null, 1500, default);
+
+        Assert.True(chunker.Parts.Count >= 3);
+        Assert.All(chunker.Parts, p => Assert.True(p.End - p.Start <= 600.001));
+        var spanning = "The vendor quoted ten weeks for delivery of the label printers which is longer than we planned.";
+        Assert.Single(segs, s => s.Text == spanning);
+        Assert.DoesNotContain(segs, s => s.Text != spanning && spanning.Contains(s.Text)); // no fragment of it either
+        Assert.Equal(sentences.Select(x => x.Text), segs.Select(s => s.Text)); // every sentence once, in order
+    }
+
+    /// <summary>Same quiet-cut rule as the ffmpeg splitter, on loudness made from a list of sentences (loud while
+    /// speaking, quiet in the pauses), without ffmpeg.</summary>
+    private sealed class QuietCutChunker : IAudioChunker
+    {
+        private readonly double[] _energy;
+        public List<AudioChunk> Parts = new();
+        public QuietCutChunker(IEnumerable<(double Start, double End, string Text)> speech, double seconds)
+        {
+            _energy = new double[(int)(seconds / FfmpegAudioChunker.FrameSeconds)];
+            for (var i = 0; i < _energy.Length; i++) _energy[i] = 1e3; // background noise
+            foreach (var x in speech)
+                for (var i = (int)(x.Start / FfmpegAudioChunker.FrameSeconds); i < Math.Min(_energy.Length, (int)(x.End / FfmpegAudioChunker.FrameSeconds)); i++)
+                    _energy[i] = 1e7 * (1 + 0.3 * Math.Sin(i)); // speech, uneven
+        }
+        public Task<IReadOnlyList<AudioChunk>> SplitAsync(byte[] audio, string ext, int chunkSeconds, CancellationToken ct)
+        {
+            var cuts = FfmpegAudioChunker.ChooseCuts(_energy, FfmpegAudioChunker.FrameSeconds, chunkSeconds, FfmpegAudioChunker.SearchSeconds, FfmpegAudioChunker.QuietSeconds);
+            var bounds = new[] { 0.0 }.Concat(cuts).Append(_energy.Length * FfmpegAudioChunker.FrameSeconds).ToArray();
+            Parts = Enumerable.Range(0, bounds.Length - 1).Select(i => new AudioChunk(bounds[i], bounds[i + 1], new byte[1000 + i], "ogg", "audio/ogg")).ToList();
+            return Task.FromResult<IReadOnlyList<AudioChunk>>(Parts);
+        }
+    }
+
+    [Fact]
+    public void Cuts_land_in_the_quietest_pause_before_the_part_length_and_never_make_a_part_too_long()
+    {
+        // 25 minutes of steady sound with pauses at 580 s (deep) and 595 s (shallow); then one at 1150 s
+        var e = Enumerable.Repeat(100.0, 150_000).ToArray();
+        for (var i = 58_000; i < 58_060; i++) e[i] = 1;
+        for (var i = 59_500; i < 59_560; i++) e[i] = 20;
+        for (var i = 115_000; i < 115_050; i++) e[i] = 1;
+
+        var cuts = FfmpegAudioChunker.ChooseCuts(e, 0.01, 600, 30, 0.4);
+
+        Assert.Equal(2, cuts.Count);
+        Assert.InRange(cuts[0], 580.0, 580.6);   // the quieter pause, not the one nearer 600 s
+        Assert.InRange(cuts[1], 1150.0, 1150.5);
+        Assert.True(cuts[1] - cuts[0] <= 600 && 1500 - cuts[1] <= 600);
+    }
+
+    [Fact]
+    public void Without_any_pause_the_cut_is_at_the_part_length_and_short_audio_is_not_cut()
+    {
+        Assert.Equal(new[] { 600.0, 1200.0 }, FfmpegAudioChunker.ChooseCuts(Enumerable.Repeat(5.0, 150_000).ToArray(), 0.01, 600, 30, 0.4));
+        Assert.Empty(FfmpegAudioChunker.ChooseCuts(Enumerable.Repeat(5.0, 60_000).ToArray(), 0.01, 600, 30, 0.4));
+    }
+
+    /// <summary>The real splitter on a generated 3½-minute tone with three short pauses (at 45 s, 100 s and 150 s) and
+    /// a continuous stretch across the 60-second mark: each cut lands in a pause, no part is longer than 60 s, and the
+    /// parts cover the audio end to end. Needs ffmpeg (installed in the API image); passes without checking when it
+    /// isn't on this machine.</summary>
+    [Fact]
+    public async Task Ffmpeg_cuts_long_audio_at_pauses_into_parts_that_cover_it_end_to_end()
     {
         var dir = Path.Combine(Path.GetTempPath(), "vp-stt-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -213,7 +303,9 @@ public class SpeechToTextTests
         {
             var wav = Path.Combine(dir, "tone.wav");
             var psi = new ProcessStartInfo("ffmpeg") { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false };
-            foreach (var a in new[] { "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=210", "-ac", "1", "-ar", "16000", wav })
+            foreach (var a in new[] { "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                         "aevalsrc=exprs='0.5*sin(2*PI*440*t)*(1-between(t,45,45.6))*(1-between(t,100,100.6))*(1-between(t,150,150.6))':d=210:s=16000",
+                         "-ac", "1", wav })
                 psi.ArgumentList.Add(a);
             Process? p;
             try { p = Process.Start(psi); } catch (System.ComponentModel.Win32Exception) { return; }
@@ -226,6 +318,10 @@ public class SpeechToTextTests
             Assert.Equal(4, chunks.Count);
             Assert.Equal(0, chunks[0].Start, 1);
             for (var i = 1; i < chunks.Count; i++) Assert.Equal(chunks[i - 1].End, chunks[i].Start, 1);
+            Assert.InRange(chunks[1].Start, 44.95, 45.65);
+            Assert.InRange(chunks[2].Start, 99.95, 100.65);
+            Assert.InRange(chunks[3].Start, 149.95, 150.65);
+            Assert.All(chunks, c => Assert.True(c.End - c.Start <= 60.05));
             Assert.Equal(210, chunks[^1].End, 0);
             Assert.All(chunks, c => Assert.Equal(("ogg", (byte)'O'), (c.Ext, c.Bytes[0])));
             Assert.All(chunks, c => Assert.True(c.Bytes.Length < 400_000));
