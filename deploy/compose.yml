@@ -69,6 +69,10 @@ services:
       Airflow__Password: ${AIRFLOW_ADMIN_PASSWORD}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # speech-to-text for meeting notes and recordings: empty = OpenAI; set to a compatible server you run
+      Transcription__BaseUrl: ${TRANSCRIPTION_BASE_URL:-}
+      Transcription__Model: ${TRANSCRIPTION_MODEL:-}
+      Transcription__ApiKey: ${TRANSCRIPTION_API_KEY:-}
       Authentication__Bff__DefaultReturnUrl: ${APP_URL:-https://${DOMAIN}}/
       Authentication__Bff__AllowedReturnUrlHosts__0: ${DOMAIN:-localhost}
       Authentication__Provisioning__BootstrapSuperadminEmails__0: ${BOOTSTRAP_SUPERADMIN_EMAIL}

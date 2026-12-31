@@ -1,0 +1,242 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+namespace ValuePulse.Backend.API.Services.Collab;
+
+/// <summary>
+/// Speech-to-text for CollabIQ recordings and spoken PulseIQ questions. Any server that implements OpenAI's
+/// <c>POST {base}/audio/transcriptions</c> API can be used: OpenAI itself (the default) or a transcription server the
+/// company runs. Settings (all optional; empty means unset):
+/// <list type="bullet">
+/// <item><c>Transcription:BaseUrl</c>: API root, default <c>https://api.openai.com/v1</c></item>
+/// <item><c>Transcription:Model</c>: model for recordings (needs timestamped segments), default <c>whisper-1</c>
+///   (older setting <c>Collab:TranscribeModel</c> still works)</item>
+/// <item><c>Transcription:QuestionModel</c>: model for spoken questions, default <c>gpt-4o-mini-transcribe</c> on OpenAI
+///   (older setting <c>OpenAI:TranscribeModel</c>), otherwise the recording model</item>
+/// <item><c>Transcription:ApiKey</c>: bearer key; with the OpenAI address the OpenAI key settings are used. The OpenAI key
+///   is never sent to another address.</item>
+/// <item><c>Transcription:MaxRequestBytes</c>: largest audio sent in one request, default 25 MB</item>
+/// <item><c>Transcription:ChunkSeconds</c>: length of each part when longer audio is split, default 600</item>
+/// </list>
+/// </summary>
+public sealed class SpeechToText
+{
+    public const string OpenAiBaseUrl = "https://api.openai.com/v1";
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
+
+    private readonly IConfiguration _cfg;
+    private readonly ILogger _log;
+    private readonly HttpClient _http;
+    private readonly IAudioChunker _chunker;
+
+    public SpeechToText(IConfiguration cfg, ILogger<SpeechToText> log) : this(cfg, log, null, null) { }
+
+    /// <param name="handler">for tests: a stub HTTP handler instead of the network</param>
+    /// <param name="chunker">for tests: how long audio is split (default ffmpeg)</param>
+    public SpeechToText(IConfiguration cfg, ILogger log, HttpMessageHandler? handler, IAudioChunker? chunker)
+    {
+        _cfg = cfg; _log = log;
+        _http = handler == null ? SharedHttp : new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
+        _chunker = chunker ?? new FfmpegAudioChunker();
+    }
+
+    private string? Setting(string key) => _cfg[key] is { } v && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+
+    public string BaseUrl => (Setting("Transcription:BaseUrl") ?? OpenAiBaseUrl).TrimEnd('/');
+    public bool UsesOpenAi => Uri.TryCreate(BaseUrl, UriKind.Absolute, out var u) && u.Host.Equals("api.openai.com", StringComparison.OrdinalIgnoreCase);
+    public string Endpoint => BaseUrl + "/audio/transcriptions";
+    public string RecordingModel => Setting("Transcription:Model") ?? Setting("Collab:TranscribeModel") ?? "whisper-1";
+    public string QuestionModel => Setting("Transcription:QuestionModel")
+        ?? (UsesOpenAi ? Setting("OpenAI:TranscribeModel") ?? "gpt-4o-mini-transcribe" : RecordingModel);
+    public long MaxRequestBytes => long.TryParse(Setting("Transcription:MaxRequestBytes"), out var b) && b > 0 ? b : 25L * 1024 * 1024;
+    public int ChunkSeconds => int.TryParse(Setting("Transcription:ChunkSeconds"), out var s) && s >= 30 ? s : 600;
+
+    /// <summary>The bearer key for the configured server, or null (no Authorization header).</summary>
+    public string? ApiKey => Setting("Transcription:ApiKey")
+        ?? (UsesOpenAi ? Setting("OpenAI:ApiKey") ?? (Environment.GetEnvironmentVariable("OPENAI_API_KEY") is { Length: > 0 } e ? e : null) ?? Setting("OpenAi:Key") : null);
+
+    /// <summary>OpenAI needs a key; a server you run may not.</summary>
+    public bool IsReady => !UsesOpenAi || ApiKey != null;
+
+    /// <summary>One request: the server's JSON answer. Throws <see cref="SpeechToTextException"/> on an error answer.</summary>
+    public async Task<JsonDocument> SendAsync(byte[] audio, string fileName, string mime, IEnumerable<KeyValuePair<string, string>> fields, CancellationToken ct)
+    {
+        using var form = new MultipartFormDataContent();
+        var file = new ByteArrayContent(audio);
+        file.Headers.ContentType = new MediaTypeHeaderValue(mime);
+        form.Add(file, "file", fileName);
+        foreach (var (k, v) in fields) form.Add(new StringContent(v), k);
+        using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = form };
+        if (ApiKey is { } key) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        using var res = await _http.SendAsync(req, ct);
+        var body = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode)
+        {
+            _log.LogWarning("Speech-to-text failed: {Status} {Body}", (int)res.StatusCode, body.Length > 300 ? body[..300] : body);
+            throw new SpeechToTextException((int)res.StatusCode);
+        }
+        try { return JsonDocument.Parse(body); }
+        catch (JsonException) { throw new SpeechToTextException((int)res.StatusCode); }
+    }
+
+    /// <summary>
+    /// A recording's timestamped transcript. Audio over <see cref="MaxRequestBytes"/> is split into parts of
+    /// <see cref="ChunkSeconds"/>; each part is transcribed in order and its times are shifted by the part's start.
+    /// A part that fails fails the whole transcript (no silent gaps).
+    /// </summary>
+    public async Task<List<CollabSegment>> TranscribeRecordingAsync(byte[] audio, string prompt, string? language, double durationSeconds, CancellationToken ct)
+    {
+        var (ext, mime) = Sniff(audio);
+        if (audio.LongLength <= MaxRequestBytes)
+            return await PartAsync(audio, ext, mime, 0, durationSeconds, prompt, language, ct);
+
+        var chunks = await _chunker.SplitAsync(audio, ext, ChunkSeconds, ct);
+        if (chunks.Count == 0) throw new SpeechToTextException(0, "The recording's audio could not be split for transcription.");
+        _log.LogInformation("Speech-to-text: {Bytes} bytes split into {Count} parts of {Seconds}s", audio.LongLength, chunks.Count, ChunkSeconds);
+        var all = new List<CollabSegment>();
+        for (var i = 0; i < chunks.Count; i++)
+        {
+            var c = chunks[i];
+            if (c.Bytes.LongLength > MaxRequestBytes)
+                throw new SpeechToTextException(0, $"Part {i + 1} of the audio is still over the request limit; lower Transcription:ChunkSeconds.");
+            // the end of the previous part helps the model carry names and sentences across the cut
+            var tail = all.Count == 0 ? "" : string.Join(" ", all.TakeLast(3).Select(x => x.Text));
+            if (tail.Length > 300) tail = tail[^300..];
+            var partPrompt = tail.Length == 0 ? prompt : $"{prompt} {tail}";
+            try { all.AddRange(await PartAsync(c.Bytes, c.Ext, c.Mime, c.Start, c.End - c.Start, partPrompt, language, ct)); }
+            catch (SpeechToTextException ex) { throw new SpeechToTextException(ex.Status, $"Part {i + 1} of {chunks.Count} could not be transcribed."); }
+        }
+        return all;
+    }
+
+    private async Task<List<CollabSegment>> PartAsync(byte[] audio, string ext, string mime, double offset, double length, string prompt, string? language, CancellationToken ct)
+    {
+        var fields = new List<KeyValuePair<string, string>>
+        {
+            new("model", RecordingModel),
+            new("response_format", "verbose_json"),
+            new("timestamp_granularities[]", "segment"),
+            new("prompt", prompt),
+        };
+        if (language is { Length: 2 }) fields.Add(new("language", language));
+        using var doc = await SendAsync(audio, "meeting." + ext, mime, fields, ct);
+        return Segments(doc.RootElement, offset, length, _log);
+    }
+
+    /// <summary>Segments from a verbose_json answer, shifted by <paramref name="offset"/>; Whisper's guesses on silence dropped.</summary>
+    public static List<CollabSegment> Segments(JsonElement root, double offset, double length, ILogger? log = null)
+    {
+        var list = new List<CollabSegment>();
+        if (root.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
+            foreach (var s in segs.EnumerateArray())
+            {
+                var text = s.TryGetProperty("text", out var tx) ? tx.GetString()?.Trim() ?? "" : "";
+                // Whisper invents words on silence and noise ("Thanks for watching", other languages). Its own rule: a
+                // segment is silence when it's likely not speech AND the words are an unsure guess (no_speech_prob alone
+                // is high on clear synthetic or studio speech); very repetitive text is a looping hallucination
+                var noSpeech = s.TryGetProperty("no_speech_prob", out var ns) && ns.ValueKind == JsonValueKind.Number ? ns.GetDouble() : 0;
+                var logProb = s.TryGetProperty("avg_logprob", out var lp) && lp.ValueKind == JsonValueKind.Number ? lp.GetDouble() : 0;
+                var ratio = s.TryGetProperty("compression_ratio", out var cr) && cr.ValueKind == JsonValueKind.Number ? cr.GetDouble() : 1;
+                if ((noSpeech > 0.6 && logProb < -0.7) || logProb < -1.2 || ratio > 2.4)
+                {
+                    log?.LogInformation("Transcript: dropped as likely not speech ({NoSpeech:0.00}/{LogProb:0.00}): {Text}", noSpeech, logProb, text.Length > 80 ? text[..80] : text);
+                    continue;
+                }
+                var start = s.TryGetProperty("start", out var st) && st.ValueKind == JsonValueKind.Number ? st.GetDouble() : 0;
+                var end = s.TryGetProperty("end", out var en) && en.ValueKind == JsonValueKind.Number ? en.GetDouble() : start;
+                if (text.Length > 0) list.Add(new CollabSegment(Math.Round(offset + start, 1), Math.Round(offset + end, 1), text));
+            }
+        else if (root.TryGetProperty("text", out var t) && t.GetString() is { Length: > 0 } all)
+            list.Add(new CollabSegment(Math.Round(offset, 1), Math.Round(offset + Math.Max(0, length), 1), all.Trim()));
+        return list;
+    }
+
+    /// <summary>The audio's real format from its first bytes (uploads can be labelled wrongly).</summary>
+    public static (string Ext, string Mime) Sniff(byte[] b)
+    {
+        if (b.Length >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) return ("webm", "audio/webm");
+        if (b.Length >= 12 && b[4] == (byte)'f' && b[5] == (byte)'t' && b[6] == (byte)'y' && b[7] == (byte)'p') return ("m4a", "audio/mp4");
+        if (b.Length >= 4 && b[0] == (byte)'O' && b[1] == (byte)'g' && b[2] == (byte)'g' && b[3] == (byte)'S') return ("ogg", "audio/ogg");
+        if (b.Length >= 4 && b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F') return ("wav", "audio/wav");
+        if (b.Length >= 4 && b[0] == (byte)'f' && b[1] == (byte)'L' && b[2] == (byte)'a' && b[3] == (byte)'C') return ("flac", "audio/flac");
+        if (b.Length >= 3 && ((b[0] == (byte)'I' && b[1] == (byte)'D' && b[2] == (byte)'3') || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0))) return ("mp3", "audio/mpeg");
+        return ("webm", "audio/webm");
+    }
+}
+
+public sealed class SpeechToTextException : Exception
+{
+    public int Status { get; }
+    public SpeechToTextException(int status, string? message = null) : base(message ?? "The speech-to-text service couldn't transcribe this audio.") { Status = status; }
+}
+
+/// <summary>A part of a long recording: its audio and where it sits in the original, in seconds.</summary>
+public sealed record AudioChunk(double Start, double End, byte[] Bytes, string Ext, string Mime);
+
+public interface IAudioChunker
+{
+    Task<IReadOnlyList<AudioChunk>> SplitAsync(byte[] audio, string ext, int chunkSeconds, CancellationToken ct);
+}
+
+/// <summary>
+/// Splits audio with ffmpeg: re-encoded to 16 kHz mono Opus (about 11 MB an hour) and cut into parts of
+/// <c>chunkSeconds</c>. The parts' start and end times come from ffmpeg's own segment list, so offsets are exact.
+/// </summary>
+public sealed class FfmpegAudioChunker : IAudioChunker
+{
+    private readonly string _ffmpeg;
+    public FfmpegAudioChunker(string? ffmpeg = null) { _ffmpeg = ffmpeg ?? "ffmpeg"; }
+
+    public async Task<IReadOnlyList<AudioChunk>> SplitAsync(byte[] audio, string ext, int chunkSeconds, CancellationToken ct)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vp-stt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var input = Path.Combine(dir, "in." + ext);
+            await File.WriteAllBytesAsync(input, audio, ct);
+            var psi = new ProcessStartInfo(_ffmpeg) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, WorkingDirectory = dir };
+            foreach (var a in new[]
+            {
+                "-nostdin", "-loglevel", "error", "-y", "-i", input, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k",
+                "-f", "segment", "-segment_time", chunkSeconds.ToString(CultureInfo.InvariantCulture), "-reset_timestamps", "1",
+                "-segment_list", Path.Combine(dir, "parts.csv"), "-segment_list_type", "csv", Path.Combine(dir, "part%04d.ogg"),
+            }) psi.ArgumentList.Add(a);
+            Process p;
+            try { p = Process.Start(psi) ?? throw new InvalidOperationException(); }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                throw new SpeechToTextException(0, "Long recordings need ffmpeg on the server to be split for transcription.");
+            }
+            using (p)
+            {
+                var err = p.StandardError.ReadToEndAsync(ct);
+                await p.StandardOutput.ReadToEndAsync(ct);
+                await p.WaitForExitAsync(ct);
+                if (p.ExitCode != 0)
+                {
+                    var msg = await err;
+                    throw new SpeechToTextException(0, "The recording's audio could not be split for transcription." + (msg.Length > 0 ? " " + (msg.Length > 200 ? msg[..200] : msg).Trim() : ""));
+                }
+            }
+            var chunks = new List<AudioChunk>();
+            foreach (var line in await File.ReadAllLinesAsync(Path.Combine(dir, "parts.csv"), ct))
+            {
+                var cols = line.Split(',');
+                if (cols.Length < 3) continue;
+                var file = Path.Combine(dir, Path.GetFileName(cols[0]));
+                if (!File.Exists(file)) continue;
+                chunks.Add(new AudioChunk(
+                    double.Parse(cols[1], CultureInfo.InvariantCulture), double.Parse(cols[2], CultureInfo.InvariantCulture),
+                    await File.ReadAllBytesAsync(file, ct), "ogg", "audio/ogg"));
+            }
+            return chunks.OrderBy(c => c.Start).ToList();
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* temp files: best effort */ }
+        }
+    }
+}
