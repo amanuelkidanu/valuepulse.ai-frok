@@ -749,6 +749,38 @@ public sealed class CollabMailService
         return new { brief = json, count = rows.Count, unread = rows.Count(r => !r.Seen) };
     }
 
+    /// <summary>For Ask across meetings and mail: the person's own emails (inbox and sent) whose subject, text or sender has any of the words,
+    /// newest first, as plain text. Only this person's mailbox is opened.</summary>
+    public async Task<List<CollabAskMail>> AskMailAsync(long companyId, long userId, IReadOnlyList<string> terms, int max, CancellationToken ct)
+    {
+        var address = await AddressAsync(companyId, userId, ct);
+        if (address == null || terms.Count == 0) return new();
+        var found = new List<CollabAskMail>();
+        using var c = await ImapAsync(address, ct);
+        var folders = new List<IMailFolder> { c.Inbox };
+        if (await RoleFolderAsync(c, "sent", ct) is { } sent) folders.Add(sent);
+        foreach (var f in folders)
+        {
+            await f.OpenAsync(FolderAccess.ReadOnly, ct);
+            SearchQuery? query = null;
+            foreach (var t in terms.Take(12))
+            {
+                var one = SearchQuery.SubjectContains(t).Or(SearchQuery.BodyContains(t)).Or(SearchQuery.FromContains(t));
+                query = query == null ? one : query.Or(one);
+            }
+            var uids = (await f.SearchAsync(query!, ct)).OrderByDescending(u => u.Id).Take(max).ToList();
+            foreach (var uid in uids)
+            {
+                var m = await f.GetMessageAsync(uid, ct);
+                var body = m.TextBody ?? (m.HtmlBody == null ? "" : Regex.Replace(Regex.Replace(m.HtmlBody, @"<(style|script)[^>]*>.*?</\1>", " ", RegexOptions.Singleline | RegexOptions.IgnoreCase), "<[^>]+>", " "));
+                found.Add(new CollabAskMail(m.MessageId ?? $"{f.FullName}/{uid.Id}", m.From.ToString(), m.To.ToString(), m.Date.UtcDateTime, m.Subject ?? "",
+                    System.Net.WebUtility.HtmlDecode(body).Trim()));
+            }
+        }
+        await c.DisconnectAsync(true, ct);
+        return found.OrderByDescending(m => m.Date).Take(max).ToList();
+    }
+
     /// <summary>For PulseIQ's "Needs your attention": unread inbox email from people (not invitations or automatic
     /// mail), the newest message per conversation.</summary>
     public async Task<List<(uint Uid, string From, string Subject, string Preview, DateTime Date)>> UnreadFromPeopleAsync(long companyId, long userId, CancellationToken ct)

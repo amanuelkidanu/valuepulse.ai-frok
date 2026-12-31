@@ -29,6 +29,16 @@ Each card shows the length and labels such as **With camera**, **From a meeting*
 | **Hide camera** / **Show camera** | Hides or shows the camera bubble, if the recording has one. |
 | **Full screen (F)** | Fills the screen. |
 
+## The recording notice
+
+Before any recording starts (a screen recording, meeting or huddle notes, or the Companion extension), the person recording must tick **I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.** CollabIQ keeps who ticked it and when (the server's time) with the recording.
+
+- Under the recording's title you see **Recording notice confirmed by NAME · DATE**. In **Recordings**, a shield icon on the card shows the same when you point at it.
+- The notes document ends with a **Recording notice** section with the same name and time.
+- **Copy notice** copies a standard message to paste in the meeting chat. It makes sense on its own. **Copy with link** adds a link to a general page about the recording on your company's CollabIQ (`/recording-notice.html`); that page has no details of your meeting.
+- The notice is the recorder's own statement. CollabIQ does not collect consent from participants, and the notice is not legal advice; check the rules that apply where you and your participants are.
+- Recordings made before the notice step was added show no notice.
+
 ## Read the notes and transcript
 
 The panel beside the player has four tabs:

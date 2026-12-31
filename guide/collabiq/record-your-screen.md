@@ -17,6 +17,7 @@ Use a recording to walk through a dashboard, explain a decision, or share an upd
    - Click the camera button to switch between **Camera bubble on** and **Camera off**.
    - Click the microphone button to switch between **Microphone on** and **Microphone off**.
    - Optionally type a title, for example "Q4 route review walkthrough". If you leave it empty, PulseIQ names the recording for you.
+   - Tick **I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.** **Start recording** stays disabled until you do. If other people can be heard or seen, click **Copy notice** (or **Copy with link**) and paste it where they will read it. See [The recording notice](watch-a-recording.md#the-recording-notice).
 3. Click **Start recording**.
 4. Your browser asks what to share. Pick a tab, a window or the whole screen. To include a tab's sound, tick **Share tab audio** in the browser's dialog.
 5. After a short countdown (**Recording starts…**), recording begins. A recording bar shows the elapsed time.

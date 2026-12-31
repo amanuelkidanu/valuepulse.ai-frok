@@ -4,6 +4,7 @@ import { $V } from "@core/values";
 import type { Collab } from "./collab";
 import { collabApi, collabLive } from "./collab";
 import { recorder, recordHere } from "./CollabRecordings";
+import { askNotice } from "./recordingNotice";
 
 const tx = (s: string) => s;
 
@@ -223,6 +224,9 @@ const startNotes = async () => {
     const id = session?.huddle?.id;
     if (!id) return;
     ui.notesAsk = false;
+    // nothing is recorded (or announced) until the person confirms the recording notice
+    const notice = await askNotice("Start notes");
+    if (!notice) return m.redraw();
     ui.notesBusy = true;
     m.redraw();
     try {
@@ -230,7 +234,13 @@ const startNotes = async () => {
         cards.set(r.huddle.id, r.huddle);
         if (session) session.huddle = r.huddle;
         await recordHere(
-            { camera: false, mic: true, title: tx("Huddle in ") + (session?.title ?? ""), meeting: { notesTo: "me", language: "auto" } },
+            {
+                camera: false,
+                mic: true,
+                title: tx("Huddle in ") + (session?.title ?? ""),
+                meeting: { notesTo: "me", language: "auto" },
+                notice,
+            },
             () => {},
         );
         if (recorder.phase == "recording") notesMine = true;

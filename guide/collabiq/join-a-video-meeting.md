@@ -58,8 +58,9 @@ You can turn on notes in the lobby (**Use PulseIQ to take notes** › **Start**)
 2. Choose the **Meeting language**, or leave **Detect automatically**.
 3. For a repeating meeting, tick **Also turn it on for future instances of this meeting** if you want notes every time.
 4. Click **Turn on notes** (in the lobby) or **Start taking notes** (in the call).
+5. In **Before you record**, click **Copy notice** and paste it in the meeting chat (or read it out), then tick **I host this meeting or have the host's permission, and I have told participants it is being recorded and transcribed.** and click **Start notes**. Nothing is recorded until you do; **Cancel** turns notes off. When notes are turned on in the lobby, this step appears once you join.
 
-While notes are on, a **PulseIQ is taking notes** badge is shown and everyone in the call is told that notes were turned on. Tell people you are recording. Click **Stop taking notes** to stop.
+While notes are on, a **PulseIQ is taking notes** badge is shown and everyone in the call is told that notes were turned on. Click **Stop taking notes** to stop. See [The recording notice](watch-a-recording.md#the-recording-notice).
 
 ## What happens next
 
